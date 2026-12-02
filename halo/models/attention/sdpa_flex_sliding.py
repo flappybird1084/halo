@@ -14,7 +14,7 @@ from halo.env import env_flag
 from halo.hardware import is_blackwell_gpu
 from halo.kernels.fp32_matmul import bmm_fp32, to_autocast_dtype
 from halo.log import warn_once
-from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
+from halo.models.attention.gpt_oss_sinks import RESOLVED_SINKS_RESET_ATTR, uses_gpt_oss_sinks
 from halo.models.attention.layout import AttentionCall, attention_call, attention_calls, has_sliding_window_layers
 from halo.models.attention.selection import (
     FLASH_MAX_HEAD_DIM,
@@ -27,6 +27,11 @@ from halo.models.attention.selection import (
 logger = logging.getLogger(__name__)
 
 SDPA_FLEX_SLIDING = "sdpa_flex_sliding"
+
+# Below this many queries a neutralized-sinks GptOss call keeps SDPA: the block-mask build, its host syncs and the
+# per-row launches cost more than the window saves (on SM120, 64 query / 8 KV heads of width 64: the op ties at 2,048,
+# a training step still loses there). A host-side length check, so the compiled kernel never sees a new guard.
+GPT_OSS_FLEX_MIN_QUERY_LEN = 2560
 
 # A call carrying any of these keeps SDPA.
 _SDPA_ONLY_KWARGS = ("s_aux", "softcap", "position_bias")
@@ -421,6 +426,21 @@ def flex_sliding_attention(
 ) -> tuple[torch.Tensor, None]:
     """Mem-efficient-only causal global calls within the budget on matmul attention, masked causal calls on
     FlexAttention, wide-head ones past the budget on mem-efficient attention per document, the rest on ``sdpa``."""
+    if kwargs.get("s_aux") is not None and _sinks_reset(module):
+        if query.shape[-2] < GPT_OSS_FLEX_MIN_QUERY_LEN:
+            return ALL_ATTENTION_FUNCTIONS["sdpa"](
+                module,
+                query,
+                key,
+                value,
+                attention_mask,
+                dropout=dropout,
+                scaling=scaling,
+                is_causal=is_causal,
+                **kwargs,
+            )
+        # Neutralized GptOss sinks (dtype min) add a zero column to the softmax, so dropping them is exact as in SDPA.
+        kwargs = {name: value for name, value in kwargs.items() if name != "s_aux"}
     boolean_mask = attention_mask is None or attention_mask.dtype == torch.bool
     eligible = (
         query.is_cuda
@@ -457,6 +477,18 @@ def flex_sliding_attention(
     )
 
 
+def _sinks_reset(module: torch.nn.Module) -> bool:
+    """Whether the run neutralized this model's GptOss sinks (``reset_sinks: true``), as the attention validator
+    recorded on its config."""
+    config = getattr(module, "config", None)
+    return config is not None and getattr(config, RESOLVED_SINKS_RESET_ATTR, None) is True
+
+
+def _sinks_block_flex(model_config) -> bool:
+    """GptOss sinks keep SDPA unless the run neutralized them; live or trainable ones need a sink-carrying kernel."""
+    return uses_gpt_oss_sinks(model_config) and getattr(model_config, RESOLVED_SINKS_RESET_ATTR, None) is not True
+
+
 def register_flex_sliding_attention() -> str:
     if SDPA_FLEX_SLIDING not in ALL_ATTENTION_FUNCTIONS:
         ALL_ATTENTION_FUNCTIONS.register(SDPA_FLEX_SLIDING, flex_sliding_attention)
@@ -475,14 +507,15 @@ def flex_sliding_enabled() -> bool:
 
 def resolve_flex_sliding_attn_implementation(model_config, attn_implementation: str) -> str:
     """Taken where the run resolved to ``sdpa`` on CUDA for a model with sliding-window layers or a head wider than
-    flash runs. Plain SDPA stays for a model whose every call carries what these kernels are not given (GptOss's sinks,
-    Gemma 2's softcap), a class transformers does not declare backend-compatible (Inkling, whose calls carry a dense
-    relative bias) and remote code, whose attention need not dispatch through the registry."""
+    flash runs. Plain SDPA stays for a model whose every call carries what these kernels are not given (GptOss's live
+    sinks, Gemma 2's softcap; neutralized GptOss sinks are dropped, as SDPA drops them), a class transformers does not
+    declare backend-compatible (Inkling, whose calls carry a dense relative bias) and remote code, whose attention need
+    not dispatch through the registry."""
     if (
         attn_implementation != "sdpa"
         or not torch.cuda.is_available()
         or not flex_sliding_enabled()
-        or uses_gpt_oss_sinks(model_config)
+        or _sinks_block_flex(model_config)
         or has_attention_logit_softcap(model_config)
     ):
         return attn_implementation
