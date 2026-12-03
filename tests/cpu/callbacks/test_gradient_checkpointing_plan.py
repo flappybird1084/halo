@@ -400,7 +400,6 @@ _CLEAN = PlanContext(
         {"trains_on_generated_rollouts": True},
         {"auto_find_batch_size": True},
         {"packed_rows": None},
-        {"packed_rows": False, "world_size": 2},
         {"multimodal_rows": True},
         {"looped_layers": True},
     ],
@@ -667,7 +666,7 @@ def test_run_context_refuses_what_the_config_and_trainer_rule_out(tmp_path):
     assert fingerprint["max_length"] == SEQ and fingerprint["num_layers"] == LAYERS
     assert fingerprint["model_type"] == "qwen3_moe" and fingerprint["total_device_bytes"] == 2**30
     refused = {
-        # A trainer that names no rows; unpacked SFT rows plan on one process (measured again as they grow).
+        # A trainer that names no rows; unpacked SFT rows plan.
         "does not pack": build(sft(packing=True), packed_rows=None),
         "generation": build(sft(packing=True), trainer_cls=_RolloutTrainer),
         "explicit": build(sft(packing=True, gradient_checkpointing_kwargs={"every_n_layers": 2})),
@@ -801,6 +800,27 @@ def test_unpacked_rows_run_a_larger_micro_batch_fully_checkpointed_and_plan_agai
     assert len(model._forward_pre_hooks) == 0
 
 
+def _unpacked_world_worker(rank: int, out_dir: str, short_rank: int):
+    """Two ranks of unpacked rows under a roomy budget; ``short_rank`` measures rows shorter than the bound."""
+    torch.set_num_threads(2)
+    tracker = _LiveBytes()
+    context = dataclasses.replace(_CLEAN, packed_rows=False, micro_batch_token_bound=SEQ)
+    callback = GradientCheckpointingPlanCallback(context, total_device_bytes=2**40, reader=_reader(tracker))
+    seq = SEQ // 2 if rank == short_rank else SEQ
+    _, flags = _drive(callback, "dense", tracker, out_dir, 3, seq=seq)
+    with open(os.path.join(out_dir, f"rank{rank}.json"), "w") as f:
+        json.dump({"plan": callback.plan.every_n_layers, "flags": flags}, f)
+
+
+@pytest.mark.parametrize(("short_rank", "plan"), [(-1, CHECKPOINTING_OFF), (1, 1)], ids=["full_rows", "short_rank"])
+def test_a_world_of_unpacked_rows_relaxes_only_when_every_rank_measured_the_largest_micro_batch(
+    tmp_path, short_rank, plan
+):
+    run_gloo_ranks(_unpacked_world_worker, 2, str(tmp_path), short_rank)
+    results = [json.loads((tmp_path / f"rank{r}.json").read_text()) for r in range(2)]
+    assert results[0] == results[1] == {"plan": plan, "flags": [plan == 1] * LAYERS}
+
+
 def test_cuda_non_torch_bytes_are_the_device_bytes_the_allocator_does_not_reserve():
     gib = 2**30
     with (
@@ -823,7 +843,7 @@ def _builder_worker(rank: int, out_dir: str, case: str):
         model,
         ParallelismConfig(),
         _PlainTrainer,
-        packed_rows=case != "unpacked",
+        packed_rows=None if case == "no_rows" else True,
         multimodal_rows=False,
     )
     outcome = {}
@@ -854,7 +874,7 @@ def _builder_worker(rank: int, out_dir: str, case: str):
         json.dump(outcome, f)
 
 
-@pytest.mark.parametrize("case", ["agreed", "mixed_memory", "mixed_model", "unpacked"])
+@pytest.mark.parametrize("case", ["agreed", "mixed_memory", "mixed_model", "no_rows"])
 def test_the_builder_agrees_one_plan_input_across_ranks_and_floors_on_an_unfinished_record(tmp_path, case):
     run_gloo_ranks(_builder_worker, 2, str(tmp_path), case)
     results = [json.loads((tmp_path / f"rank{rank}.json").read_text()) for rank in range(2)]
@@ -914,8 +934,16 @@ def test_the_script_hands_the_plan_the_rows_its_caller_names():
         # The env switch plans a run whose config checkpoints, and leaves one that does not alone.
         with mock.patch.dict(os.environ, {"HALO_GRADIENT_CHECKPOINTING_PLAN": "1"}):
             assert configure_balancing_and_build_callbacks(args, config, "model", context) == ["plan"]
+            # A run the plan refuses trains fully checkpointed under the switch, and raises under the config's auto.
+            build.side_effect = ValueError("refused")
+            assert configure_balancing_and_build_callbacks(args, config, "model", context) == []
+            args.gradient_checkpointing_plan = "auto"
+            with pytest.raises(ValueError, match="refused"):
+                configure_balancing_and_build_callbacks(args, config, "model", context)
+            args.gradient_checkpointing_plan = "off"
             config.gradient_checkpointing = False
             assert configure_balancing_and_build_callbacks(args, config, "model", context) == []
+            assert build.call_count == 5
 
 
 class _Stop(Exception):

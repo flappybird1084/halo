@@ -251,7 +251,8 @@ def build_plan_context(
         multimodal_rows=multimodal_rows,
         ep_group_size=parallelism_config.ep_group_size,
         looped_layers=is_looped(model.config),
-        world_size=get_global_world_size(),
+        micro_batch_token_bound=training_config.per_device_train_batch_size
+        * (getattr(training_config, "max_length", None) or 0),
     )
 
 
@@ -286,8 +287,9 @@ def build_plan_fingerprint(
 class GradientCheckpointingPlanCallback(TrainerCallback):
     """Measure this process's step :data:`MEASURE_STEP` fully checkpointed and checkpoint only what the budget needs
     from the next step on, never below ``floor_index``. The record is written unfinished and train end marks it
-    finished, so the next run knows whether this one survived its plan. Unpacked rows (one process) vary in token
-    count, so a micro-batch larger than the measured one runs fully checkpointed and is measured for a new plan."""
+    finished, so the next run knows whether this one survived its plan. Unpacked rows vary in token count: one process
+    runs a micro-batch larger than the measured one fully checkpointed and measures it for a new plan, and a world,
+    where no rank can change its layers alone, relaxes only when every rank measured ``micro_batch_token_bound``."""
 
     def __init__(
         self,
@@ -317,7 +319,7 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         input_ids = kwargs.get("input_ids")
         if input_ids is None or not torch.is_grad_enabled():
             return
-        relaxed = self.plan is not None and self.plan.every_n_layers != 1
+        relaxed = self.plan is not None and self.plan.every_n_layers != 1 and get_global_world_size() == 1
         if relaxed and self._probe is None and input_ids.numel() > self._planned_tokens:
             apply_checkpointing_policy(model, 1)
             self._probe = StepMemoryProbe(model, self.reader)
@@ -345,7 +347,17 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         )
         world = step_memory_across_ranks(reading)
         budget = plan_budget_bytes(world, self.total_device_bytes, self.context.ep_group_size)
-        every_n, predicted = resolve_policy(world, self.context.num_layers, budget, self.floor_index)
+        floor_index = self.floor_index
+        if not self.context.packed_rows and get_global_world_size() > 1:
+            bound = self.context.micro_batch_token_bound
+            if not 0 < bound <= rank_min([self._step_tokens])[0]:
+                floor_index = len(candidate_policies(self.context.num_layers)) - 1
+                if is_global_main_process():
+                    logger.warning(
+                        f"The measured step held fewer than per_device_train_batch_size x max_length = {bound} "
+                        "tokens on some rank, so a later micro-batch can be larger: the run stays fully checkpointed."
+                    )
+        every_n, predicted = resolve_policy(world, self.context.num_layers, budget, floor_index)
         self.plan = GradientCheckpointingPlan(every_n_layers=every_n, fingerprint=self.context.fingerprint)
         agree_plan(self.plan)
         apply_checkpointing_policy(model, every_n)

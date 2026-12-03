@@ -239,19 +239,25 @@ def configure_balancing_and_build_callbacks(
         generate_callback=generate_callback,
         max_seq_len=max_seq_len,
     )
-    # The env switch plans every run that checkpoints, whatever its config says.
+    # The env switch plans every run that checkpoints and can take a plan; the config's ``auto`` raises on a refusal.
     env_plan = env_flag("HALO_GRADIENT_CHECKPOINTING_PLAN") and training_config.gradient_checkpointing
     if args.gradient_checkpointing_plan == "auto" or env_plan:
-        callbacks.append(
-            build_gradient_checkpointing_plan_callback(
-                training_config,
-                model,
-                context.parallelism_config,
-                context.trainer_cls,
-                packed_rows=packed_rows,
-                multimodal_rows=multimodal_rows,
+        try:
+            callbacks.append(
+                build_gradient_checkpointing_plan_callback(
+                    training_config,
+                    model,
+                    context.parallelism_config,
+                    context.trainer_cls,
+                    packed_rows=packed_rows,
+                    multimodal_rows=multimodal_rows,
+                )
             )
-        )
+        except ValueError as refusal:
+            if args.gradient_checkpointing_plan == "auto":
+                raise
+            if is_global_main_process():
+                logger.warning(f"HALO_GRADIENT_CHECKPOINTING_PLAN: the run stays fully checkpointed. {refusal}")
     return callbacks
 
 

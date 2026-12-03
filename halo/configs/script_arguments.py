@@ -282,7 +282,7 @@ class CommonScriptArguments(TorchProfilerArguments, CheckpointArguments, ModelLo
             "help": "auto: measure one fully checkpointed step, then checkpoint only every k-th text decoder layer "
             "(or none) while the predicted peak fits the device memory budget, one plan for every rank; a "
             "relaunch into the same output_dir after an unfinished run checkpoints at least one step more. SFT "
-            "text rows only (unpacked ones on one process); refused under PP, torch_compile, auto_find_batch_size, RL rollouts, multimodal rows, "
+            "text rows only; refused under PP, torch_compile, auto_find_batch_size, RL rollouts, multimodal rows, "
             "activation offload, an explicit every_n_layers, model-level checkpointing or gradient_checkpointing "
             "off. "
             "See agent-docs/training-methods/callbacks.md#gradientcheckpointingplancallback."
