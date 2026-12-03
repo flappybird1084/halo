@@ -24,6 +24,7 @@ from torch.distributed.utils import _apply_to_tensors
 from transformers.modeling_utils import PreTrainedModel
 
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
+from halo.kernels.lowp.fp8_allgather import MXFP8WeightAllGather, fp8_weight_all_gather_enabled
 from halo.models.introspection.loops import module_calls
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import (
@@ -379,6 +380,7 @@ def apply_fsdp2_per_layer(
         units = _layer_units(trunk, splits, left_out, per_unit, [layer_calls.get(id(layer), 1) for layer in trunk])
         if head is not None:
             units.append([len(trunk)])
+        fp8_gather = MXFP8WeightAllGather() if fp8_weight_all_gather_enabled() and dp_mesh.size() > 1 else None
         for unit in units:
             unit_layers = [layers[index] for index in unit]
             for index in unit:
@@ -386,6 +388,9 @@ def apply_fsdp2_per_layer(
                 for module in splits[index]:
                     _shard(module, reserved=root_reserved)
             _shard(*unit_layers, reserved=root_reserved)
+            if fp8_gather is not None:
+                # Opt-in: the unit's bf16 weights cross the wire as MXFP8 (masters, grads and optimizer stay bf16).
+                unit_layers[0].set_custom_all_gather(fp8_gather)
             if len(unit_layers) > 1:
                 _install_unit_hooks(unit_layers)
             for index in unit:
