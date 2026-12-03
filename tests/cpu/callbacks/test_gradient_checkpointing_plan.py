@@ -222,7 +222,7 @@ def _measured(kind: str, tracker: _LiveBytes, batch: int = 1, seq: int = SEQ, ac
         reset_peak=False,
     )
     reading = probe.close()
-    assert reading.peak == peak < SPIKE_BYTES
+    assert peak <= reading.peak < SPIKE_BYTES  # the ledger keeps only the last phase the probe reset it for
     return model, optimizer, reading
 
 
@@ -268,8 +268,8 @@ def test_the_backward_peak_keeps_the_optimizer_phase_out_of_the_relaxed_predicti
     the fully checkpointed step's peak (short rows, few activations)."""
     tracker = _LiveBytes()
     model, optimizer, reading = _measured("dense", tracker, seq=SEQ // 4)
-    assert reading.peak > reading.backward_peak
-    unsplit = dataclasses.replace(reading, backward_peak=reading.peak)
+    assert reading.peak > max(reading.layer_peaks)
+    unsplit = dataclasses.replace(reading, layer_peaks=(reading.peak,) * LAYERS)
     for k in (CHECKPOINTING_OFF, 2):
         apply_checkpointing_policy(model, k)
         measured = _train_step(model, optimizer, tracker, seq=SEQ // 4)
@@ -333,7 +333,7 @@ def _memory(**fields) -> StepMemory:
     base = {
         "peak": 100,
         "head_phase_peak": 90,
-        "backward_peak": 100,
+        "layer_peaks": (100,) * LAYERS,
         "layer_recompute_bytes": 11,
         "layer_input_bytes": 1,
         "reserved_peak": 100,
@@ -359,15 +359,21 @@ def test_resolve_policy_takes_the_least_recompute_that_fits_a_reserved_and_non_t
         assert counts == sorted(set(counts)) and counts[-1] == layers and counts[1] >= layers / 8, layers
         assert layers < 8 or counts[-2] >= layers - layers // 8 - 1, layers
     assert resolve_policy(step, LAYERS, 10**9) == (CHECKPOINTING_OFF, predict_peak(step, LAYERS, CHECKPOINTING_OFF))
-    # off adds 8 * 10 to the head phase (170); every 4 checkpoints 2 layers: +60 -> head 150, backward 160.
-    assert resolve_policy(step, LAYERS, 160) == (4, 160)
+    # off adds 8 * 10 to the head phase (170); every 8 leaves 7 plain: head 160, and the top layer's backward holds
+    # the 6 below it (160).
+    assert resolve_policy(step, LAYERS, 160) == (8, 160)
+    # The backward allocates gradients as it descends: where the lowest layers peak, few plain layers are still held,
+    # so a step whose peak is there takes no checkpointing at no cost.
+    descending = _memory(head_phase_peak=20, layer_peaks=tuple(100 - 10 * i for i in range(LAYERS)))
+    assert predict_peak(descending, LAYERS, CHECKPOINTING_OFF) == 100
+    assert predict_peak(_memory(layer_peaks=(100,) * LAYERS), LAYERS, CHECKPOINTING_OFF) == 170
     assert resolve_policy(step, LAYERS, 99)[0] == 1  # nothing lighter fits
     # A floor bounds the choice from below and never relaxes what the budget needs.
     assert resolve_policy(step, LAYERS, 10**9, floor_index=1)[0] == 8
-    assert resolve_policy(step, LAYERS, 160, floor_index=1)[0] == 4
+    assert resolve_policy(step, LAYERS, 160, floor_index=2) == (4, 150)
     assert resolve_policy(step, LAYERS, 10**9, floor_index=7)[0] == 1
-    # One plain layer fits where four do not: +10.
-    assert resolve_policy(step, LAYERS, 115) == (-8, 110)
+    # One plain layer fits where two do not: the top one, held through the head phase alone.
+    assert resolve_policy(step, LAYERS, 115) == (-8, 100)
     # The optimizer phase is the same under every policy, so it floors the prediction.
     assert predict_peak(_memory(peak=300), LAYERS, CHECKPOINTING_OFF) == 300
     assert plan_budget_bytes(step, 1000, ep_group_size=1) == 850
@@ -426,7 +432,7 @@ def _consensus_worker(rank: int, out_dir: str):
     local = _memory(
         peak=2600 + 150 * rank,
         head_phase_peak=2500 + 150 * rank,
-        backward_peak=2600 + 150 * rank,
+        layer_peaks=(2600 + 150 * rank,) * LAYERS,
         layer_recompute_bytes=60 + 10 * rank,
         layer_input_bytes=8 - rank % 2,
         reserved_peak=2600 + 150 * rank,
@@ -454,9 +460,10 @@ def test_world_reduced_readings_give_every_rank_one_plan_and_a_divergence_raises
     assert results[0]["world"]["peak"] == 2600 + 150 * (WORLD - 1)  # the hottest rank governs
     assert results[0]["world"]["layer_input_bytes"] == 7  # and the smallest checkpoint input
     assert results[0]["world"]["reserved_peak"] == 2600 + 150 * (WORLD - 1)
-    # The most memory outside any rank's allocator: every 4 fits the min-reduced budget, not this one.
+    # The most memory outside any rank's allocator: every 8 fits the budget without it, not this one.
     assert results[0]["world"]["non_torch_bytes"] == 30 * (WORLD - 1)
-    assert results[0]["plan"] == 3  # relaxed, not the full-checkpointing fallback
+    assert results[0]["world"]["layer_peaks"] == [2600 + 150 * (WORLD - 1)] * LAYERS
+    assert results[0]["plan"] == 4  # relaxed, not the full-checkpointing fallback
     # It names the field and the bypass that works, since an explicit every_n_layers is itself refused under auto.
     assert all(r["diverged"] and "every_n_layers" in r["diverged"] for r in results)
     assert all("gradient_checkpointing_plan: off" in r["diverged"] for r in results)
@@ -465,7 +472,7 @@ def test_world_reduced_readings_give_every_rank_one_plan_and_a_divergence_raises
 def _ratio_worker(rank: int, out_dir: str):
     # Rank 0 is the hottest; rank 1 allocates less but reserves the most per allocated byte (90 against 120).
     peak = 100 - 10 * rank
-    local = _memory(peak=peak, head_phase_peak=peak, backward_peak=peak, reserved_peak=100 + 20 * rank)
+    local = _memory(peak=peak, head_phase_peak=peak, layer_peaks=(peak,) * LAYERS, reserved_peak=100 + 20 * rank)
     world = step_memory_across_ranks(local)
     with open(os.path.join(out_dir, f"rank{rank}.json"), "w") as f:
         json.dump(
@@ -762,7 +769,9 @@ def test_the_callback_prices_the_backward_phase_at_its_own_pre_optimizer_mark(tm
     seq = SEQ // 4
     reading = _measured("dense", _LiveBytes(), seq=seq)[2]
     marked = predict_peak(reading, LAYERS, CHECKPOINTING_OFF)
-    unmarked = predict_peak(dataclasses.replace(reading, backward_peak=reading.peak), LAYERS, CHECKPOINTING_OFF)
+    unmarked = predict_peak(
+        dataclasses.replace(reading, layer_peaks=(reading.peak,) * LAYERS), LAYERS, CHECKPOINTING_OFF
+    )
     assert unmarked > 1.02 * marked
     tracker = _LiveBytes()
     callback = GradientCheckpointingPlanCallback(

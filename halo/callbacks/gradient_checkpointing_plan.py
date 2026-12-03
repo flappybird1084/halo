@@ -21,6 +21,7 @@ from halo.distributed.parallelism_config import ParallelismConfig
 from halo.hardware import detect_gpu_model
 from halo.models.gradient_checkpointing import in_backward_pass
 from halo.models.gradient_checkpointing_plan import (
+    CHECKPOINTING_OFF,
     PLAN_OFF_REMEDY,
     RUN_PLAN_VERSION,
     GradientCheckpointingPlan,
@@ -31,6 +32,7 @@ from halo.models.gradient_checkpointing_plan import (
     fingerprint_mismatches,
     plan_budget_bytes,
     plan_layers,
+    predict_peak,
     recompute_floor_index,
     reject_unplannable_run,
     resolve_policy,
@@ -54,6 +56,8 @@ logger = logging.getLogger(__name__)
 MEASURE_STEP = 2
 # Fixed-point scale of a rank's reserved-to-allocated ratio in the int64 world reduction.
 RESERVED_RATIO_SCALE = 10**6
+# The probe's phases beside a layer's index: the forward with the head's backward, and the optimizer step.
+HEAD_PHASE, OPTIMIZER_PHASE = -1, -2
 
 
 @dataclass(frozen=True)
@@ -84,28 +88,33 @@ CUDA_MEMORY = MemoryReader(
 
 class StepMemoryProbe:
     """One step's :class:`~halo.models.gradient_checkpointing_plan.StepMemory`, from a wrapper on every plan layer's
-    checkpoint function, inside the recompute scope it installs: the peak at each micro-step's first backward
-    recompute, each recompute's allocation delta, a checkpoint's input size and the peak before the optimizer step.
-    transformers checkpoints a layer's ``forward``, inside its module hooks, so only the checkpointed function runs again
+    checkpoint function, inside the recompute scope it installs: the peak of each phase (the allocator's peak is
+    reset where a layer's recompute or the optimizer step begins), each recompute's allocation delta and a checkpoint's
+    input size. transformers checkpoints a layer's ``forward``, inside its module hooks, so only the checkpointed function runs again
     in the recompute. Early stop is off for the step, so a non-reentrant recompute runs to its layer's end."""
 
     def __init__(self, model, reader: MemoryReader):
         self._reader = reader
-        self._head_phase_peak = 0
-        self._backward_peak: int | None = None
+        self._phase = HEAD_PHASE
+        self._phase_peaks: dict[int, int] = {}
         self._recompute: list[int] = []
         self._layer_input = 0
-        self._in_backward_recompute = False
         self._checkpoint_funcs = {layer: layer._gradient_checkpointing_func for layer in plan_layers(model)}
-        for layer, checkpoint in self._checkpoint_funcs.items():
-            layer._gradient_checkpointing_func = self._measuring(checkpoint)
+        for index, (layer, checkpoint) in enumerate(self._checkpoint_funcs.items()):
+            layer._gradient_checkpointing_func = self._measuring(index, checkpoint)
         self._early_stop = torch.utils.checkpoint.set_checkpoint_early_stop(False)
         self._early_stop.__enter__()
         reader.reset_peak()
 
+    def _enter(self, phase: int) -> None:
+        """Bank the peak of the phase that ends here, across micro-steps."""
+        self._phase_peaks[self._phase] = max(self._phase_peaks.get(self._phase, 0), self._reader.peak())
+        self._phase = phase
+        self._reader.reset_peak()
+
     def mark_backward_end(self) -> None:
-        """Take the peak of the step's forwards and backwards, before the optimizer step allocates its own."""
-        self._backward_peak = self._reader.peak()
+        """End the lowest layer's phase before the optimizer step allocates its own."""
+        self._enter(OPTIMIZER_PHASE)
 
     def close(self) -> StepMemory | None:
         """Restore the checkpoint functions; the step's reading, or None when no layer recomputed (nothing
@@ -115,35 +124,34 @@ class StepMemoryProbe:
         self._early_stop.__exit__(None, None, None)
         if not self._recompute:
             return None
-        peak = self._reader.peak()
+        self._enter(HEAD_PHASE)
         return StepMemory(
-            peak=peak,
-            head_phase_peak=self._head_phase_peak,
-            backward_peak=peak if self._backward_peak is None else self._backward_peak,
+            peak=max(self._phase_peaks.values()),
+            head_phase_peak=self._phase_peaks.get(HEAD_PHASE, 0),
+            layer_peaks=tuple(self._phase_peaks.get(index, 0) for index in range(len(self._checkpoint_funcs))),
             layer_recompute_bytes=max(self._recompute),
             layer_input_bytes=self._layer_input,
             reserved_peak=self._reader.reserved_peak(),
             non_torch_bytes=self._reader.non_torch(),
         )
 
-    def _measuring(self, checkpoint: Callable) -> Callable:
+    def _measuring(self, index: int, checkpoint: Callable) -> Callable:
         """``functools.wraps`` keeps the scoped marker and the ``__wrapped__`` chain to the installed ``partial``."""
 
         @functools.wraps(checkpoint)
         def measuring(function: Callable, *args, **kwargs):
-            return checkpoint(functools.partial(self._measure, function), *args, **kwargs)
+            return checkpoint(functools.partial(self._measure, index, function), *args, **kwargs)
 
         return measuring
 
-    def _measure(self, function: Callable, *args, **kwargs):
+    def _measure(self, index: int, function: Callable, *args, **kwargs):
         if not in_backward_pass():
-            self._in_backward_recompute = False
+            if self._phase != HEAD_PHASE:
+                self._enter(HEAD_PHASE)
             if args and isinstance(args[0], torch.Tensor):
                 self._layer_input = args[0].untyped_storage().nbytes()
             return function(*args, **kwargs)
-        if not self._in_backward_recompute:
-            self._head_phase_peak = max(self._head_phase_peak, self._reader.peak())
-            self._in_backward_recompute = True
+        self._enter(index)
         start = self._reader.allocated()
         output = function(*args, **kwargs)
         self._recompute.append(self._reader.allocated() - start)
@@ -155,19 +163,19 @@ def step_memory_across_ranks(local: StepMemory) -> StepMemory:
     with the input and grows with the peaks and recompute bytes, and the budget shrinks with non-torch bytes and the
     reserved ratio. The ratio is each rank's own; the world's reserved peak is the world peak at the largest."""
     ratio = -(-local.reserved_peak * RESERVED_RATIO_SCALE // max(local.peak, 1))
-    peak, head, backward, recompute, neg_input, world_ratio, non_torch = rank_max(
+    peak, head, recompute, neg_input, world_ratio, non_torch, *layer_peaks = rank_max(
         [
             local.peak,
             local.head_phase_peak,
-            local.backward_peak,
             local.layer_recompute_bytes,
             -local.layer_input_bytes,
             ratio,
             local.non_torch_bytes,
+            *local.layer_peaks,
         ]
     )
     reserved = -(-peak * world_ratio // RESERVED_RATIO_SCALE)
-    return StepMemory(peak, head, backward, recompute, -neg_input, reserved, non_torch)
+    return StepMemory(peak, head, tuple(layer_peaks), recompute, -neg_input, reserved, non_torch)
 
 
 def agree_plan(plan: GradientCheckpointingPlan) -> None:
@@ -329,6 +337,9 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         self._steps_begun += 1
         self._step_tokens = 0
         if self.plan is None and self._steps_begun == MEASURE_STEP:
+            if self.reader is CUDA_MEMORY:
+                # What step 1's warm-ups left cached would read as this step's fragmentation.
+                torch.cuda.empty_cache()
             self._probe = StepMemoryProbe(model, self.reader)
 
     def on_pre_optimizer_step(self, args, state, control, **kwargs):
@@ -373,8 +384,11 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
                 f"Checkpointing plan at step {state.global_step}: every_n_layers={every_n} ({checkpointed} of "
                 f"{self.context.num_layers} layers checkpointed; 0 = off, -k = all but every k-th{floor}), "
                 f"predicted peak {predicted / gib:.2f} GiB allocated against a {budget / gib:.2f} GiB budget (fully "
-                f"checkpointed: peak {world.peak / gib:.2f} GiB, reserved {world.reserved_peak / gib:.2f} GiB, one "
-                f"layer's activations {world.layer_recompute_bytes / gib:.3f} GiB)."
+                f"checkpointed: peak {world.peak / gib:.2f} GiB, of it {world.head_phase_peak / gib:.2f} GiB before "
+                f"the first recompute and {max(world.layer_peaks) / gib:.2f} GiB in the layers' backward, reserved "
+                f"{world.reserved_peak / gib:.2f} GiB; a layer not checkpointed holds "
+                f"{(world.layer_recompute_bytes - world.layer_input_bytes) / gib:.3f} GiB, and none checkpointed "
+                f"would peak {predict_peak(world, self.context.num_layers, CHECKPOINTING_OFF) / gib:.2f} GiB)."
             )
 
     def on_train_end(self, args, state, control, **kwargs):
