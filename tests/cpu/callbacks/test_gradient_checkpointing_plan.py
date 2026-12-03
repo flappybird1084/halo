@@ -399,7 +399,8 @@ _CLEAN = PlanContext(
         {"torch_compile": True},
         {"trains_on_generated_rollouts": True},
         {"auto_find_batch_size": True},
-        {"packed_rows": False},
+        {"packed_rows": None},
+        {"packed_rows": False, "world_size": 2},
         {"multimodal_rows": True},
         {"looped_layers": True},
     ],
@@ -666,8 +667,8 @@ def test_run_context_refuses_what_the_config_and_trainer_rule_out(tmp_path):
     assert fingerprint["max_length"] == SEQ and fingerprint["num_layers"] == LAYERS
     assert fingerprint["model_type"] == "qwen3_moe" and fingerprint["total_device_bytes"] == 2**30
     refused = {
-        # packing: true over a corpus pre-processed unpacked trains padded rows of varying length.
-        "does not pack": build(sft(packing=True), packed_rows=False),
+        # A trainer that names no rows; unpacked SFT rows plan on one process (measured again as they grow).
+        "does not pack": build(sft(packing=True), packed_rows=None),
         "generation": build(sft(packing=True), trainer_cls=_RolloutTrainer),
         "explicit": build(sft(packing=True, gradient_checkpointing_kwargs={"every_n_layers": 2})),
         "offload": build(sft(packing=True, gradient_checkpointing_kwargs={"offload": True})),
@@ -683,6 +684,7 @@ def test_run_context_refuses_what_the_config_and_trainer_rule_out(tmp_path):
     for word, context in refused.items():
         reasons = refusal_reasons(context)
         assert len(reasons) == 1 and word in reasons[0], (word, reasons)
+    assert refusal_reasons(build(sft(packing=True), packed_rows=False)) == []
 
 
 def _callback_worker(rank: int, out_dir: str, budget_case: str):
@@ -763,6 +765,40 @@ def test_the_callback_prices_the_backward_phase_at_its_own_pre_optimizer_mark(tm
     )
     _drive(callback, "dense", tracker, str(tmp_path), 3, seq=seq)
     assert callback.plan.every_n_layers == CHECKPOINTING_OFF
+
+
+def test_unpacked_rows_run_a_larger_micro_batch_fully_checkpointed_and_plan_again_from_it(tmp_path):
+    """Short rows relax to off under a budget the long rows do not fit: the first long step must not run on the short
+    rows' plan, and the plan after it is the one a launch measuring long rows resolves."""
+    short = SEQ // 4
+    reading = _measured("dense", _LiveBytes())[2]
+    target = (predict_peak(reading, LAYERS, 4) + predict_peak(reading, LAYERS, 8)) // 2
+    tracker = _LiveBytes()
+    callback = GradientCheckpointingPlanCallback(
+        dataclasses.replace(_CLEAN, packed_rows=False),
+        total_device_bytes=int(target / DENSE_BUDGET_FRACTION),
+        reader=_reader(tracker),
+    )
+    model, args, state = _enabled("dense"), _Args(str(tmp_path)), _State()
+    optimizer = _optimizer(model)
+    ran_checkpointed = []
+    plan_layers(model)[1].register_forward_pre_hook(
+        lambda layer, _: ran_checkpointed.append(layer.gradient_checkpointing)
+    )
+    callback.on_train_begin(args, state, None, model=model)
+    plans = []
+    for seq in (short, short, short, SEQ, SEQ, short):
+        callback.on_step_begin(args, state, None, model=model)
+        before_optimizer = functools.partial(callback.on_pre_optimizer_step, args, state, None)
+        _train_step(model, optimizer, tracker, before_optimizer, seed=state.global_step, seq=seq)
+        state.global_step += 1
+        callback.on_step_end(args, state, None, model=model)
+        plans.append(callback.plan.every_n_layers if callback.plan else None)
+    callback.on_train_end(args, state, None)
+    assert plans == [None, CHECKPOINTING_OFF, CHECKPOINTING_OFF, 4, 4, 4]
+    # Layer 1 is checkpointed only under full checkpointing: steps 1-2, then the first long step.
+    assert ran_checkpointed == [True, True, False, True, False, False]
+    assert len(model._forward_pre_hooks) == 0
 
 
 def test_cuda_non_torch_bytes_are_the_device_bytes_the_allocator_does_not_reserve():
@@ -868,12 +904,18 @@ def test_the_script_hands_the_plan_the_rows_its_caller_names():
             args, "config", "model", context, packed_rows=True, multimodal_rows=True
         ) == ["plan"]
         assert build.call_args.kwargs == {"packed_rows": True, "multimodal_rows": True}
-        # A script that names no rows (every trainer but SFT) hands the plan unpacked text rows, which it refuses.
+        # A script that names no rows (every trainer but SFT) hands the plan none, which it refuses.
         configure_balancing_and_build_callbacks(args, "config", "model", context)
-        assert build.call_args.kwargs == {"packed_rows": False, "multimodal_rows": False}
+        assert build.call_args.kwargs == {"packed_rows": None, "multimodal_rows": False}
         args.gradient_checkpointing_plan = "off"
-        assert configure_balancing_and_build_callbacks(args, "config", "model", context) == []
+        config = SimpleNamespace(gradient_checkpointing=True)
+        assert configure_balancing_and_build_callbacks(args, config, "model", context) == []
         assert build.call_count == 2
+        # The env switch plans a run whose config checkpoints, and leaves one that does not alone.
+        with mock.patch.dict(os.environ, {"HALO_GRADIENT_CHECKPOINTING_PLAN": "1"}):
+            assert configure_balancing_and_build_callbacks(args, config, "model", context) == ["plan"]
+            config.gradient_checkpointing = False
+            assert configure_balancing_and_build_callbacks(args, config, "model", context) == []
 
 
 class _Stop(Exception):

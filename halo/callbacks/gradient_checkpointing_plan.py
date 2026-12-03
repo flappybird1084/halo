@@ -232,10 +232,11 @@ def build_plan_context(
     parallelism_config: ParallelismConfig,
     trainer_cls: type,
     *,
-    packed_rows: bool,
+    packed_rows: bool | None,
     multimodal_rows: bool,
 ) -> PlanContext:
-    """The refusal facts of this run, ``packed_rows`` and ``multimodal_rows`` as its collator builds them."""
+    """The refusal facts of this run, ``packed_rows`` and ``multimodal_rows`` as its collator builds them (None: the
+    trainer names no rows)."""
     gc_kwargs = training_config.gradient_checkpointing_kwargs or {}
     return PlanContext(
         num_layers=len(plan_layers(model)),
@@ -250,6 +251,7 @@ def build_plan_context(
         multimodal_rows=multimodal_rows,
         ep_group_size=parallelism_config.ep_group_size,
         looped_layers=is_looped(model.config),
+        world_size=get_global_world_size(),
     )
 
 
@@ -284,7 +286,8 @@ def build_plan_fingerprint(
 class GradientCheckpointingPlanCallback(TrainerCallback):
     """Measure this process's step :data:`MEASURE_STEP` fully checkpointed and checkpoint only what the budget needs
     from the next step on, never below ``floor_index``. The record is written unfinished and train end marks it
-    finished, so the next run knows whether this one survived its plan."""
+    finished, so the next run knows whether this one survived its plan. Unpacked rows (one process) vary in token
+    count, so a micro-batch larger than the measured one runs fully checkpointed and is measured for a new plan."""
 
     def __init__(
         self,
@@ -301,9 +304,28 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         self.plan: GradientCheckpointingPlan | None = None
         self._steps_begun = 0
         self._probe: StepMemoryProbe | None = None
+        self._step_tokens = 0
+        self._planned_tokens = 0
+        self._token_watch = None
+
+    def on_train_begin(self, args, state, control, model=None, **kwargs):
+        if not self.context.packed_rows:
+            self._token_watch = model.register_forward_pre_hook(self._measure_larger_micro_batch, with_kwargs=True)
+
+    def _measure_larger_micro_batch(self, model, args, kwargs):
+        """Before the forward builds its graph, so the larger micro-batch itself runs fully checkpointed."""
+        input_ids = kwargs.get("input_ids")
+        if input_ids is None or not torch.is_grad_enabled():
+            return
+        relaxed = self.plan is not None and self.plan.every_n_layers != 1
+        if relaxed and self._probe is None and input_ids.numel() > self._planned_tokens:
+            apply_checkpointing_policy(model, 1)
+            self._probe = StepMemoryProbe(model, self.reader)
+        self._step_tokens = max(self._step_tokens, input_ids.numel())
 
     def on_step_begin(self, args, state, control, model=None, **kwargs):
         self._steps_begun += 1
+        self._step_tokens = 0
         if self.plan is None and self._steps_begun == MEASURE_STEP:
             self._probe = StepMemoryProbe(model, self.reader)
 
@@ -315,6 +337,7 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         if self._probe is None:
             return
         reading, self._probe = self._probe.close(), None
+        self._planned_tokens = self._step_tokens
         # Joined before the reduce: a rank raising alone would strand its peers in it.
         reject_across_ranks(
             None if reading is not None else "no checkpointed layer recomputed in the measured step",
@@ -342,6 +365,8 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
             )
 
     def on_train_end(self, args, state, control, **kwargs):
+        if self._token_watch is not None:
+            self._token_watch.remove()
         if self.plan is not None:
             save_gradient_checkpointing_plan(args.output_dir, replace(self.plan, finished=True))
 
@@ -352,7 +377,7 @@ def build_gradient_checkpointing_plan_callback(
     parallelism_config: ParallelismConfig,
     trainer_cls: type,
     *,
-    packed_rows: bool,
+    packed_rows: bool | None,
     multimodal_rows: bool,
 ) -> GradientCheckpointingPlanCallback:
     """COLLECTIVE: the callback, floored by the record in ``output_dir`` and budgeted on the world's smallest device.
