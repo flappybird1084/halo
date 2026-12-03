@@ -1,8 +1,10 @@
 #!/usr/bin/env python
 """The lean-state SM120 expert FFN against the Functions it replaces: output and every gradient bit for bit, and two
-``[rows, hidden]`` tensors fewer held for backward. The kernels are Triton, so the dispatch gate is patched open and
-the checks run on any CUDA device."""
+``[rows, hidden]`` tensors fewer held for backward; without the expert output, a third fewer and the routing-weight
+gradient within bf16 rounding. The kernels are Triton, so the dispatch gate is patched open and the checks run on any
+CUDA device."""
 
+import functools
 from unittest import mock
 
 import torch
@@ -39,7 +41,7 @@ def _operands():
     return tokens, weights, banks, top.indices + 1, cotangent
 
 
-def _reference(tokens, banks, sorted_weights, sorted_token_idx, inv_map, offs):
+def _reference(tokens, banks, sorted_weights, sorted_token_idx, sorted_expert_ids, inv_map, offs):
     gate_w, up_w, down_w, gate_bias, up_bias, down_bias = banks
     sorted_tokens = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map)
     gate = grouped_mm_with_bias(sorted_tokens, gate_w, gate_bias, offs=offs)
@@ -48,20 +50,28 @@ def _reference(tokens, banks, sorted_weights, sorted_token_idx, inv_map, offs):
     return MoEWeightedUnpermute.apply(expert_out, sorted_weights, sorted_token_idx, inv_map)
 
 
-def _lean(tokens, banks, sorted_weights, sorted_token_idx, inv_map, offs):
-    return lean_expert_ffn(tokens, tuple(banks), COMBINE, sorted_weights, sorted_token_idx, inv_map, offs)
+def _lean(tokens, banks, sorted_weights, sorted_token_idx, sorted_expert_ids, inv_map, offs, **mode):
+    return lean_expert_ffn(
+        tokens, tuple(banks), COMBINE, sorted_weights, sorted_token_idx, sorted_expert_ids, inv_map, offs, **mode
+    )
 
 
-def _run(ffn, weights_need_grad: bool = True):
-    """Output, gradients and the bytes the graph holds between forward and backward."""
+def _run(ffn, weights_need_grad: bool = True, zeroed_weights: int = 0):
+    """Output, gradients (the routing weights' last, per sorted slot) and the bytes the graph holds between forward
+    and backward. The first ``zeroed_weights`` sorted slots carry a weight of exactly zero."""
     tokens, weights, banks, experts, cotangent = _operands()
-    weights.requires_grad_(weights_need_grad)
     before = torch.cuda.memory_allocated()
-    sorted_token_idx, sorted_weights, _, offs, inv_map = sort_routing_by_expert(experts, weights, EXPERTS, None)
-    out = ffn(tokens, banks, sorted_weights.to(torch.bfloat16), sorted_token_idx, inv_map, offs)
-    del sorted_token_idx, sorted_weights, offs, inv_map
+    sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = sort_routing_by_expert(
+        experts, weights, EXPERTS, None
+    )
+    sorted_weights = sorted_weights.to(torch.bfloat16)
+    sorted_weights = torch.cat([sorted_weights[:zeroed_weights] * 0, sorted_weights[zeroed_weights:]])
+    if not weights_need_grad:
+        sorted_weights = sorted_weights.detach()
+    out = ffn(tokens, banks, sorted_weights, sorted_token_idx, sorted_expert_ids, inv_map, offs)
+    del sorted_token_idx, sorted_expert_ids, offs, inv_map
     held = torch.cuda.memory_allocated() - before
-    leaves = [tokens, *banks, *([weights] if weights_need_grad else [])]
+    leaves = [tokens, *banks, *([sorted_weights] if weights_need_grad else [])]
     return out, torch.autograd.grad(out, leaves, cotangent), held
 
 
@@ -82,6 +92,30 @@ def test_the_graph_holds_two_row_tensors_fewer():
     assert reference_held - lean_held >= 0.95 * 2 * row_tensor, (reference_held, lean_held)
 
 
+def test_without_the_expert_output_only_the_routing_weight_gradient_moves_and_within_bf16_rounding():
+    zeroed = 5
+    want, want_grads, reference_held = _run(_reference, zeroed_weights=zeroed)
+    got, got_grads, held = _run(functools.partial(_lean, keep_expert_out=False), zeroed_weights=zeroed)
+    assert torch.equal(got, want)
+    assert all(torch.equal(a, b) for a, b in zip(got_grads[:-1], want_grads[:-1], strict=True))
+    assert reference_held - held >= 0.95 * 3 * TOKENS * TOP_K * 2 * (HIDDEN + WIDTH) // 2
+    got_w, want_w = got_grads[-1].float(), want_grads[-1].float()
+    assert torch.isfinite(got_w).all()
+    # Each is one bf16 rounding per element of a HIDDEN-wide dot away from the exact value, then cast to bf16.
+    assert ((got_w - want_w)[zeroed:].norm() / want_w[zeroed:].norm()).item() < 2e-2
+    assert (got_w - want_w)[zeroed:].abs().max() < 2e-2 * want_w.abs().max()
+    # A zero weight keeps the bias term alone.
+    assert (got_w[:zeroed] != want_w[:zeroed]).any()
+
+
+def test_an_unread_output_is_zeros_and_changes_no_gradient():
+    lean = functools.partial(_lean, keep_expert_out=False)
+    _, want_grads, _ = _run(lean)
+    got, got_grads, _ = _run(functools.partial(lean, output_unread=True))
+    assert got.shape == (TOKENS, HIDDEN) and torch.count_nonzero(got) == 0
+    assert all(torch.equal(a, b) for a, b in zip(got_grads, want_grads, strict=True))
+
+
 @gpu_test_main(exact_world_size=1, prefix="expert_ffn_sm120", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -92,6 +126,16 @@ def run(ctx) -> dict:
             test_output_and_every_gradient_match_bit_for_bit,
         )
         record_check(checks, "the_graph_holds_two_row_tensors_fewer", test_the_graph_holds_two_row_tensors_fewer)
+        record_check(
+            checks,
+            "without_the_expert_output_only_the_routing_weight_gradient_moves_and_within_bf16_rounding",
+            test_without_the_expert_output_only_the_routing_weight_gradient_moves_and_within_bf16_rounding,
+        )
+        record_check(
+            checks,
+            "an_unread_output_is_zeros_and_changes_no_gradient",
+            test_an_unread_output_is_zeros_and_changes_no_gradient,
+        )
     return {"checks": checks}
 
 

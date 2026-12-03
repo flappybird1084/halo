@@ -50,14 +50,19 @@ def _grouped_rows_kernel(
     stride_cm,
     stride_cn,
     stride_bias,
+    dot_ptr,
+    row_dot_ptr,
+    stride_dm,
     GROUPS: tl.constexpr,
     HAS_BIAS: tl.constexpr,
+    ROW_DOT: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
     """``C[rows of g] = A[rows of g] @ B[g] (+ bias[g])``: one program per (row tile of one group, column tile).
-    Programs past the last group's tiles exit."""
+    Programs past the last group's tiles exit. ``ROW_DOT`` also stores each row's dot of the fp32 accumulator with
+    the same columns of ``D``, one partial per column tile."""
     pid_n = tl.program_id(0)
     group, row_begin, row_end = _row_tile(offs_ptr, tl.program_id(1), GROUPS, BLOCK_M)
     if group >= 0:
@@ -81,6 +86,10 @@ def _grouped_rows_kernel(
             acc += bias.to(tl.float32)[None, :]
         c_ptrs = c_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn
         tl.store(c_ptrs, acc.to(c_ptr.dtype.element_ty), mask=mask_m[:, None] & mask_n[None, :])
+        if ROW_DOT:
+            d_ptrs = dot_ptr + offs_m[:, None] * stride_dm + offs_n[None, :]
+            d = tl.load(d_ptrs, mask=mask_m[:, None] & mask_n[None, :], other=0.0).to(tl.float32)
+            tl.store(row_dot_ptr + offs_m * tl.cdiv(N, BLOCK_N) + pid_n, tl.sum(acc * d, axis=1), mask=mask_m)
 
 
 @triton.jit
@@ -196,16 +205,23 @@ BIAS_GRAD_CHUNKED_ROWS = 8192
 
 
 def grouped_rows_mm(
-    a: torch.Tensor, b: torch.Tensor, offs: torch.Tensor, bias: torch.Tensor | None = None, config=None
-) -> torch.Tensor:
+    a: torch.Tensor,
+    b: torch.Tensor,
+    offs: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    config=None,
+    row_dot: torch.Tensor | None = None,
+):
     """``[R, K] @ [G, K, N] (+ bias [G, N]) -> [R, N]``, rows grouped by the int32 group ends ``offs``; the bias is
-    added to the fp32 accumulator."""
+    added to the fp32 accumulator. With a contiguous ``row_dot`` ``[R, N]``, a pair with the fp32 ``[R]`` dots of each
+    output row, before its rounding to ``a``'s dtype, with that row of ``row_dot``."""
     k_contiguous = b.stride(1) == 1 and b.stride(2) != 1
     block_m, block_n, block_k, warps, stages = config or (ROWS_K_CONTIGUOUS_CONFIG if k_contiguous else ROWS_CONFIG)
     rows, k = a.shape
     groups, _, n = b.shape
     out = torch.empty((rows, n), device=a.device, dtype=a.dtype)
     grid = (triton.cdiv(n, block_n), triton.cdiv(rows, block_m) + groups)
+    dots = out if row_dot is None else torch.empty((rows, grid[0]), device=a.device, dtype=torch.float32)
     _grouped_rows_kernel[grid](
         a,
         b,
@@ -223,15 +239,19 @@ def grouped_rows_mm(
         out.stride(0),
         out.stride(1),
         0 if bias is None else bias.stride(0),
+        out if row_dot is None else row_dot,
+        dots,
+        0 if row_dot is None else row_dot.stride(0),
         GROUPS=groups,
         HAS_BIAS=bias is not None,
+        ROW_DOT=row_dot is not None,
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         BLOCK_K=block_k,
         num_warps=warps,
         num_stages=stages,
     )
-    return out
+    return out if row_dot is None else (out, dots.sum(dim=1))
 
 
 def grouped_weight_grad(

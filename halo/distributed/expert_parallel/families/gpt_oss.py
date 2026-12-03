@@ -12,6 +12,7 @@ from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
 from halo.kernels.grouped_mm import grouped_mm_with_bias, runs_sm120_kernel
 from halo.kernels.moe_permute import MoEExpertBiasGather
 from halo.kernels.moe_route_sort import sort_routing_by_expert
+from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR
 from halo.models.moe.expert_layout import split_interleaved_gate_up
 from halo.models.moe.family_specs import GPT_OSS
@@ -149,7 +150,9 @@ class EPGptOssMoELayer(EPMoELayerBase):
         recv_counts: tuple[int, ...] | None,
     ) -> torch.Tensor:
         """Through :func:`~halo.kernels.expert_ffn_sm120.lean_expert_ffn` where its kernels serve this layer and it is
-        enabled, bit for bit the base path; at ``ep_size`` 1 only, the one layout whose warm-up covers it."""
+        enabled, bit for bit the base path while the expert output is kept. At ``ep_size`` 1 only: no warm-up launches
+        the kernel variant its backward takes without that output, and a compile inside a DeepEP span stalls every
+        peer."""
         attrs = (*self._deinterleaved_gate_up_attrs(), "down_proj")
         banks = [getattr(self, attr).to(output_dtype) for attr in attrs]
         biases = [getattr(self, f"{attr}_bias", None) for attr in attrs]
@@ -163,22 +166,29 @@ class EPGptOssMoELayer(EPMoELayerBase):
             and runs_sm120_kernel(tokens, banks[0], experts)
         )
         if serves and not expert_ffn_sm120.lean_backward_enabled():
-            # The sorted tokens and the combine, less the tokens themselves where the router does not hold them.
-            saved_rows = 2 * experts.numel() - tokens.shape[0] * self._fp32_router_input
+            # The sorted tokens, the combine and a dropped expert output, less the tokens themselves where the
+            # router does not hold them.
+            saved_rows = (2 + expert_ffn_sm120.DROP_EXPERT_OUTPUT) * experts.numel()
+            saved_rows -= tokens.shape[0] * self._fp32_router_input
             expert_ffn_sm120.offer_plain_layer_saving(saved_rows * tokens.shape[1] * tokens.element_size())
         if not serves or not expert_ffn_sm120.lean_backward_enabled():
             return super()._compute_experts_grouped(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
-        sorted_token_idx, sorted_weights, _, offs, inv_map = sort_routing_by_expert(
+        sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = sort_routing_by_expert(
             experts, weights, self.experts_per_rank, None
         )
+        # A scope wraps one decoder layer, which only adds this output to its residual: the recompute reads no value.
+        scope = active_recompute_scope()
         return expert_ffn_sm120.lean_expert_ffn(
             tokens,
             (*banks, *(bias.to(output_dtype) for bias in biases)),
             self._gptoss_glu,
             sorted_weights.to(output_dtype),
             sorted_token_idx,
+            sorted_expert_ids,
             inv_map,
             offs,
+            keep_expert_out=not expert_ffn_sm120.DROP_EXPERT_OUTPUT,
+            output_unread=expert_ffn_sm120.DROP_EXPERT_OUTPUT and scope is not None and scope.is_recompute,
         )
 
     def _grouped_expert_ffn(
