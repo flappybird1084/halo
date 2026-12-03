@@ -1,9 +1,13 @@
 """``torch.nn.functional.grouped_mm`` with a backward that materializes the broadcast (zero-stride) grads SM100+
 rejects (``"Invalid strides/sizes, got [0, 0, 0]"``) and offsets cast to the int32 the kernel requires."""
 
+import functools
+
 import torch
 import torch.nn.functional as F
 from torch.autograd import Function
+
+from halo.kernels.grouped_mm_sm120 import grouped_bias_grad, grouped_rows_mm, grouped_weight_grad
 
 # torch's grouped GEMM reads every operand's trailing stride as a multiple of this; a rank or width below it is refused
 # with a stride error at the first matmul, not at construction.
@@ -11,6 +15,34 @@ GROUPED_MM_STRIDE_ALIGNMENT_BYTES = 16
 # torch's bf16 grouped GEMM (GroupMM.cu, SM 9.x and 10.x) takes a small CUTLASS tile where the rows per group (for the
 # weight gradient, the weight's input width) or the output width is at most this, else a large one: two per layout.
 GROUPED_MM_SMALL_TILE_DIM = 128
+
+
+@functools.cache
+def _device_is_sm120(device_index: int) -> bool:
+    return torch.cuda.get_device_capability(device_index)[0] == 12
+
+
+def runs_sm120_kernel(mat_a: torch.Tensor, mat_b: torch.Tensor, offs: torch.Tensor | None) -> bool:
+    """SM120 has no grouped kernel in torch's bf16 ``grouped_mm``: it reads ``offs`` back to the host and loops a
+    cuBLAS GEMM per group. The Triton kernels serve bf16 calls with group ends there instead."""
+    return (
+        offs is not None
+        and mat_a.is_cuda
+        and mat_a.dtype == mat_b.dtype == torch.bfloat16
+        and mat_a.dim() == 2
+        and _device_is_sm120(mat_a.device.index)
+    )
+
+
+def _grouped_mm(mat_a: torch.Tensor, mat_b: torch.Tensor, offs: torch.Tensor | None) -> torch.Tensor:
+    """``F.grouped_mm`` for the two layouts the expert compute runs: ``[R, K] @ [G, K, N]`` and, for a weight
+    gradient, ``[K, R] @ [R, N] -> [G, K, N]``."""
+    if runs_sm120_kernel(mat_a, mat_b, offs):
+        if mat_b.dim() == 3:
+            return grouped_rows_mm(mat_a, mat_b, offs)
+        if mat_b.dim() == 2:
+            return grouped_weight_grad(mat_a.transpose(0, 1), mat_b, offs)
+    return F.grouped_mm(mat_a, mat_b, offs=offs)
 
 
 def grouped_mm_grads(mat_a, mat_b, grad_output, offs, needs_a: bool, needs_b: bool):
@@ -22,8 +54,8 @@ def grouped_mm_grads(mat_a, mat_b, grad_output, offs, needs_a: bool, needs_b: bo
             grad_output = torch.empty(grad_output.shape, dtype=grad_output.dtype, device=grad_output.device)
         else:
             grad_output = grad_output.contiguous()
-    grad_a = F.grouped_mm(grad_output, mat_b.transpose(-2, -1), offs=offs) if needs_a else None
-    grad_b = F.grouped_mm(mat_a.transpose(-2, -1), grad_output, offs=offs) if needs_b else None
+    grad_a = _grouped_mm(grad_output, mat_b.transpose(-2, -1), offs) if needs_a else None
+    grad_b = _grouped_mm(mat_a.transpose(-2, -1), grad_output, offs) if needs_b else None
     return grad_a, grad_b
 
 
@@ -36,7 +68,7 @@ class _GroupedMMFunction(Function):
         if offs is not None:
             offs = offs.to(torch.int32)
         ctx.save_for_backward(mat_a, mat_b, offs)
-        return F.grouped_mm(mat_a, mat_b, offs=offs)
+        return _grouped_mm(mat_a, mat_b, offs)
 
     @staticmethod
     def backward(ctx, grad_output):
@@ -49,3 +81,30 @@ class _GroupedMMFunction(Function):
 
 def grouped_mm(mat_a, mat_b, *, offs=None):
     return _GroupedMMFunction.apply(mat_a, mat_b, offs)
+
+
+class _SM120GroupedMMBiasFunction(Function):
+    """``mat_a @ mat_b[g] + bias[g]`` per group in one SM120 kernel, the bias added to the fp32 accumulator; its
+    gradient is each group's row sum."""
+
+    @staticmethod
+    def forward(ctx, mat_a, mat_b, bias, offs):
+        offs = offs.to(torch.int32)
+        ctx.save_for_backward(mat_a, mat_b, offs)
+        ctx.bias_dtype = bias.dtype
+        return grouped_rows_mm(mat_a, mat_b, offs, bias=bias)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        mat_a, mat_b, offs = ctx.saved_tensors
+        grad_output = grad_output.contiguous()
+        grad_mat_a, grad_mat_b = grouped_mm_grads(
+            mat_a, mat_b, grad_output, offs, ctx.needs_input_grad[0], ctx.needs_input_grad[1]
+        )
+        grad_bias = grouped_bias_grad(grad_output, offs, ctx.bias_dtype) if ctx.needs_input_grad[2] else None
+        return grad_mat_a, grad_mat_b, grad_bias, None
+
+
+def grouped_mm_with_bias(mat_a, mat_b, bias, *, offs):
+    """``grouped_mm`` plus the per-group ``bias`` ``[G, N]``; call only where :func:`runs_sm120_kernel` holds."""
+    return _SM120GroupedMMBiasFunction.apply(mat_a, mat_b, bias, offs)

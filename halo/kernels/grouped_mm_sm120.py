@@ -1,0 +1,232 @@
+"""Grouped GEMM on SM120 (RTX PRO 6000 Blackwell), where torch's bf16 ``grouped_mm`` has no grouped kernel: it reads
+the group ends back to the host and runs one cuBLAS GEMM per group. These Triton kernels read the group ends on the
+device, so a call launches one kernel and never synchronizes."""
+
+from __future__ import annotations
+
+import torch
+import triton
+import triton.language as tl
+
+
+@triton.jit(do_not_specialize=["rows"])
+def _grouped_rows_kernel(
+    a_ptr,
+    b_ptr,
+    c_ptr,
+    bias_ptr,
+    offs_ptr,
+    rows,
+    N,
+    K,
+    stride_am,
+    stride_ak,
+    stride_be,
+    stride_bk,
+    stride_bn,
+    stride_cm,
+    stride_cn,
+    stride_bias,
+    GROUPS: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """``C[rows of g] = A[rows of g] @ B[g] (+ bias[g])``: one program per (row tile of one group, column tile).
+    Programs past the last group's tiles exit."""
+    pid_n = tl.program_id(0)
+    pid_m = tl.program_id(1)
+    group = -1
+    row_begin = 0
+    row_end = 0
+    tiles_before = 0
+    group_start = 0
+    for g in range(GROUPS):
+        group_end = tl.load(offs_ptr + g)
+        tiles = tl.cdiv(group_end - group_start, BLOCK_M)
+        hit = (pid_m >= tiles_before) & (pid_m < tiles_before + tiles)
+        group = tl.where(hit, g, group)
+        row_begin = tl.where(hit, group_start + (pid_m - tiles_before) * BLOCK_M, row_begin)
+        row_end = tl.where(hit, group_end, row_end)
+        tiles_before += tiles
+        group_start = group_end
+    if group >= 0:
+        offs_m = (row_begin + tl.arange(0, BLOCK_M)).to(tl.int64)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        offs_k = tl.arange(0, BLOCK_K)
+        mask_m = offs_m < row_end
+        mask_n = offs_n < N
+        a_ptrs = a_ptr + offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak
+        b_ptrs = b_ptr + group.to(tl.int64) * stride_be + offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        for k in range(0, tl.cdiv(K, BLOCK_K)):
+            k_left = K - k * BLOCK_K
+            a = tl.load(a_ptrs, mask=mask_m[:, None] & (offs_k[None, :] < k_left), other=0.0)
+            b = tl.load(b_ptrs, mask=(offs_k[:, None] < k_left) & mask_n[None, :], other=0.0)
+            acc = tl.dot(a, b, acc)
+            a_ptrs += BLOCK_K * stride_ak
+            b_ptrs += BLOCK_K * stride_bk
+        if HAS_BIAS:
+            bias = tl.load(bias_ptr + group.to(tl.int64) * stride_bias + offs_n, mask=mask_n, other=0.0)
+            acc += bias.to(tl.float32)[None, :]
+        c_ptrs = c_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn
+        tl.store(c_ptrs, acc.to(c_ptr.dtype.element_ty), mask=mask_m[:, None] & mask_n[None, :])
+
+
+@triton.jit
+def _grouped_weight_grad_kernel(
+    a_ptr,
+    g_ptr,
+    c_ptr,
+    offs_ptr,
+    K,
+    N,
+    stride_am,
+    stride_ak,
+    stride_gm,
+    stride_gn,
+    stride_ce,
+    stride_ck,
+    stride_cn,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """``C[g] = A[rows of g]^T @ G[rows of g]``, ``[K, N]`` per group, zero for an empty group: one program per
+    (group, output tile), reducing over the group's rows."""
+    pid = tl.program_id(0)
+    group = tl.program_id(1)
+    tiles_n = tl.cdiv(N, BLOCK_N)
+    pid_k = pid // tiles_n
+    pid_n = pid % tiles_n
+    start = tl.load(offs_ptr + group - 1, mask=group > 0, other=0)
+    end = tl.load(offs_ptr + group)
+    offs_k = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask_k = offs_k < K
+    mask_n = offs_n < N
+    acc = tl.zeros((BLOCK_K, BLOCK_N), dtype=tl.float32)
+    for m in range(start, end, BLOCK_M):
+        offs_m = (m + tl.arange(0, BLOCK_M)).to(tl.int64)
+        mask_m = offs_m < end
+        a = tl.load(
+            a_ptr + offs_m[None, :] * stride_am + offs_k[:, None] * stride_ak,
+            mask=mask_k[:, None] & mask_m[None, :],
+            other=0.0,
+        )
+        g = tl.load(
+            g_ptr + offs_m[:, None] * stride_gm + offs_n[None, :] * stride_gn,
+            mask=mask_m[:, None] & mask_n[None, :],
+            other=0.0,
+        )
+        acc = tl.dot(a, g, acc)
+    c_ptrs = c_ptr + group.to(tl.int64) * stride_ce + offs_k[:, None] * stride_ck + offs_n[None, :] * stride_cn
+    tl.store(c_ptrs, acc.to(c_ptr.dtype.element_ty), mask=mask_k[:, None] & mask_n[None, :])
+
+
+@triton.jit
+def _grouped_bias_grad_kernel(
+    g_ptr, c_ptr, offs_ptr, N, stride_gm, stride_gn, stride_ce, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr
+):
+    """``C[g] = sum of G[rows of g]``, ``[N]`` per group in fp32: one program per (group, column tile)."""
+    group = tl.program_id(0)
+    offs_n = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask_n = offs_n < N
+    start = tl.load(offs_ptr + group - 1, mask=group > 0, other=0)
+    end = tl.load(offs_ptr + group)
+    acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    for m in range(start, end, BLOCK_M):
+        offs_m = (m + tl.arange(0, BLOCK_M)).to(tl.int64)
+        g = tl.load(
+            g_ptr + offs_m[:, None] * stride_gm + offs_n[None, :] * stride_gn,
+            mask=(offs_m < end)[:, None] & mask_n[None, :],
+            other=0.0,
+        )
+        acc += tl.sum(g.to(tl.float32), axis=0)
+    tl.store(c_ptr + group.to(tl.int64) * stride_ce + offs_n, acc.to(c_ptr.dtype.element_ty), mask=mask_n)
+
+
+# (BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages), swept on an RTX PRO 6000 at the gpt-oss-20b expert shapes.
+ROWS_CONFIG = (128, 128, 32, 4, 3)
+# For a K-contiguous B (the transposed weight of the input gradient), a deeper K tile: 1.5x at 1k tokens, even past 4k.
+ROWS_K_CONTIGUOUS_CONFIG = (128, 128, 64, 4, 2)
+WEIGHT_GRAD_CONFIG = (32, 128, 128, 4, 3)
+
+
+def grouped_rows_mm(
+    a: torch.Tensor, b: torch.Tensor, offs: torch.Tensor, bias: torch.Tensor | None = None, config=None
+) -> torch.Tensor:
+    """``[R, K] @ [G, K, N] (+ bias [G, N]) -> [R, N]``, rows grouped by the int32 group ends ``offs``; the bias is
+    added to the fp32 accumulator."""
+    k_contiguous = b.stride(1) == 1 and b.stride(2) != 1
+    block_m, block_n, block_k, warps, stages = config or (ROWS_K_CONTIGUOUS_CONFIG if k_contiguous else ROWS_CONFIG)
+    rows, k = a.shape
+    groups, _, n = b.shape
+    out = torch.empty((rows, n), device=a.device, dtype=a.dtype)
+    grid = (triton.cdiv(n, block_n), triton.cdiv(rows, block_m) + groups)
+    _grouped_rows_kernel[grid](
+        a,
+        b,
+        out,
+        a if bias is None else bias,
+        offs,
+        rows,
+        n,
+        k,
+        a.stride(0),
+        a.stride(1),
+        b.stride(0),
+        b.stride(1),
+        b.stride(2),
+        out.stride(0),
+        out.stride(1),
+        0 if bias is None else bias.stride(0),
+        GROUPS=groups,
+        HAS_BIAS=bias is not None,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        BLOCK_K=block_k,
+        num_warps=warps,
+        num_stages=stages,
+    )
+    return out
+
+
+def grouped_weight_grad(a: torch.Tensor, grad: torch.Tensor, offs: torch.Tensor, config=None) -> torch.Tensor:
+    """``[R, K]^T @ [R, N]`` per group -> ``[G, K, N]``."""
+    block_m, block_n, block_k, warps, stages = config or WEIGHT_GRAD_CONFIG
+    k, n, groups = a.shape[1], grad.shape[1], offs.shape[0]
+    out = torch.empty((groups, k, n), device=a.device, dtype=a.dtype)
+    grid = (triton.cdiv(k, block_k) * triton.cdiv(n, block_n), groups)
+    _grouped_weight_grad_kernel[grid](
+        a,
+        grad,
+        out,
+        offs,
+        k,
+        n,
+        a.stride(0),
+        a.stride(1),
+        grad.stride(0),
+        grad.stride(1),
+        out.stride(0),
+        out.stride(1),
+        out.stride(2),
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        BLOCK_K=block_k,
+        num_warps=warps,
+        num_stages=stages,
+    )
+    return out
+
+
+def grouped_bias_grad(grad: torch.Tensor, offs: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """The gradient of a per-group bias: the sum of each group's rows of ``grad``, ``[G, N]``."""
+    n, groups = grad.shape[1], offs.shape[0]
+    out = torch.empty((groups, n), device=grad.device, dtype=dtype)
+    _grouped_bias_grad_kernel[(groups, triton.cdiv(n, 256))](
+        grad, out, offs, n, grad.stride(0), grad.stride(1), out.stride(0), BLOCK_M=32, BLOCK_N=256, num_warps=4
+    )
+    return out

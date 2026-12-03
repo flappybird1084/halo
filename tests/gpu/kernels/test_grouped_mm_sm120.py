@@ -1,0 +1,108 @@
+#!/usr/bin/env python
+"""The SM120 grouped GEMM against an fp32 per-group reference: forward, input and weight gradients, the bias epilogue
+and its gradient, an empty group, ragged groups past a tile, and the dispatch that serves it from ``grouped_mm``."""
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+from halo.kernels import grouped_mm as dispatch
+from halo.kernels.grouped_mm import grouped_mm, grouped_mm_with_bias, runs_sm120_kernel
+from halo.kernels.grouped_mm_sm120 import grouped_bias_grad, grouped_rows_mm, grouped_weight_grad
+
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12,
+    reason="the SM120 grouped GEMM runs on compute capability 12.x only",
+)
+
+# bf16 against fp32 over K = 2880 (gpt-oss-20b's expert width): the dispatch path's own error, a few ULP of the output.
+REL_TOL = 4e-3
+EXPERTS, K, N = 8, 2880, 1536
+# Ragged groups: one empty, one under a tile, one past several tiles, none on a tile edge.
+GROUP_ROWS = (0, 17, 300, 129, 1, 455, 64, 230)
+
+
+def _offs():
+    return torch.tensor(GROUP_ROWS, device="cuda").cumsum(0).to(torch.int32)
+
+
+def _per_group(fn):
+    """``fn(group, start, end)`` stacked over the groups."""
+    out, start = [], 0
+    for group, end in enumerate(_offs().tolist()):
+        out.append(fn(group, start, end))
+        start = end
+    return out
+
+
+def _rel(got, want):
+    return ((got.float() - want).norm() / want.norm()).item()
+
+
+@pytest.fixture
+def operands():
+    torch.manual_seed(0)
+    rows = sum(GROUP_ROWS)
+    a = torch.randn(rows, K, device="cuda", dtype=torch.bfloat16)
+    b = torch.randn(EXPERTS, K, N, device="cuda", dtype=torch.bfloat16) * 0.02
+    grad = torch.randn(rows, N, device="cuda", dtype=torch.bfloat16)
+    bias = torch.randn(EXPERTS, N, device="cuda", dtype=torch.bfloat16)
+    return a, b, grad, bias
+
+
+def test_forward_and_input_gradient_match_the_per_group_product(operands):
+    a, b, grad, _ = operands
+    want = torch.cat(_per_group(lambda g, s, e: a[s:e].float() @ b[g].float()))
+    want_dx = torch.cat(_per_group(lambda g, s, e: grad[s:e].float() @ b[g].float().T))
+    assert _rel(grouped_rows_mm(a, b, _offs()), want) < REL_TOL
+    # The input gradient reads the weight transposed (K-contiguous), the layout with its own tile.
+    assert _rel(grouped_rows_mm(grad, b.transpose(-2, -1), _offs()), want_dx) < REL_TOL
+
+
+def test_weight_gradient_matches_and_an_empty_group_gets_zero(operands):
+    a, _, grad, _ = operands
+    want = torch.stack(_per_group(lambda g, s, e: a[s:e].float().T @ grad[s:e].float()))
+    got = grouped_weight_grad(a, grad, _offs())
+    assert _rel(got, want) < REL_TOL
+    assert torch.count_nonzero(got[0]) == 0
+
+
+def test_the_bias_epilogue_and_its_gradient(operands):
+    a, b, grad, bias = operands
+    want = torch.cat(_per_group(lambda g, s, e: a[s:e].float() @ b[g].float() + bias[g].float()))
+    assert _rel(grouped_rows_mm(a, b, _offs(), bias=bias), want) < REL_TOL
+    want_bias = torch.stack(_per_group(lambda g, s, e: grad[s:e].float().sum(0)))
+    got_bias = grouped_bias_grad(grad, _offs(), torch.float32)
+    assert torch.allclose(got_bias, want_bias, rtol=1e-4, atol=1e-2)
+
+
+def test_autograd_through_the_bias_function_matches_an_fp32_reference(operands):
+    """Output and all three gradients, against fp32 autograd over the per-group products."""
+    a0, b0, grad, bias0 = operands
+    a, b, bias = (t.clone().requires_grad_() for t in (a0, b0, bias0))
+    grouped_mm_with_bias(a, b, bias, offs=_offs()).backward(grad)
+    ra, rb, rbias = (t.float().requires_grad_() for t in (a0, b0, bias0))
+    want = torch.cat(_per_group(lambda g, s, e: ra[s:e] @ rb[g] + rbias[g]))
+    want.backward(grad.float())
+    assert _rel(grouped_mm_with_bias(a0, b0, bias0, offs=_offs()), want.detach()) < REL_TOL
+    for got, ref in ((a.grad, ra.grad), (b.grad, rb.grad), (bias.grad, rbias.grad)):
+        assert _rel(got, ref) < REL_TOL
+
+
+def test_grouped_mm_dispatches_bf16_to_the_kernel_and_the_rest_to_torch(operands, monkeypatch):
+    a, b, grad, _ = operands
+    assert runs_sm120_kernel(a, b, _offs())
+    assert not runs_sm120_kernel(a.float(), b.float(), _offs())
+    assert not runs_sm120_kernel(a, b, None)
+    calls = []
+    monkeypatch.setattr(
+        dispatch.F, "grouped_mm", lambda *args, **kwargs: calls.append(args) or F.grouped_mm(*args, **kwargs)
+    )
+    a = a.clone().requires_grad_()
+    b = b.clone().requires_grad_()
+    grouped_mm(a, b, offs=_offs()).backward(grad)
+    assert calls == []  # forward, input and weight gradients all on the kernel
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

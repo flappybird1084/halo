@@ -8,6 +8,7 @@ import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
+from halo.kernels.grouped_mm import grouped_mm_with_bias, runs_sm120_kernel
 from halo.kernels.moe_permute import MoEExpertBiasGather
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR
 from halo.models.moe.expert_layout import split_interleaved_gate_up
@@ -153,8 +154,15 @@ class EPGptOssMoELayer(EPMoELayerBase):
     def _grouped_proj_with_bias(
         self, x: torch.Tensor, weight_attr: str, offs: torch.Tensor, out_dtype: torch.dtype, eids: torch.Tensor
     ) -> torch.Tensor:
-        out = self._expert_proj(x, weight_attr, offs, out_dtype)
         bias = getattr(self, f"{weight_attr}_bias", None)
+        weight = getattr(self, weight_attr).to(out_dtype)
+        plain_bf16 = (self._lowp is None or not self._lowp.enabled) and not (
+            self._expert_adapters_enabled and weight_attr in self._expert_lora_attrs
+        )
+        if bias is not None and plain_bf16 and runs_sm120_kernel(x, weight, offs):
+            # One kernel adds the bias in its epilogue: no [T, N] bias gather and add per projection.
+            return grouped_mm_with_bias(x, weight, bias.to(out_dtype), offs=offs)
+        out = self._expert_proj(x, weight_attr, offs, out_dtype)
         # MoEExpertBiasGather's backward is an atomic-free GEMM: index_add's value, no bf16 atomic.
         return out if bias is None else out + MoEExpertBiasGather.apply(bias, eids)
 
