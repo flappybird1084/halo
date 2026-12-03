@@ -12,6 +12,7 @@ from halo.kernels.lowp.quantization import cached_fake_quant
 from halo.optimizers.adamw_bf16 import AdamWBF16
 from halo.optimizers.flash_adamw import build_flash_adamw_optimizer
 from halo.optimizers.muon import build_muon_optimizer
+from tests.common.adamw_bf16_reference import PerParameterAdamWBF16
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.optimizer_state import assert_optimizer_state_bit_exact
 
@@ -566,6 +567,88 @@ def test_restore_replays_the_rounding():
     print("  PASSED: restored optimizers round as the uninterrupted run did")
 
 
+# An embedding table off the block size: 2880-wide rows over 1024-element blocks, a short last block.
+_TABLE = (301, 2880)
+
+
+def _table_step(optimizers, params, step: int) -> None:
+    """A gradient on a few rows, one of them -0.0, and exact zeros elsewhere; clipped on odd steps, flagged (unset) on
+    every third, and scaled by infinity on step 5, which turns every zero into NaN."""
+    generator = torch.Generator(device="cuda").manual_seed(step)
+    grad = torch.zeros(_TABLE, device="cuda", dtype=torch.bfloat16)
+    rows = torch.randint(0, _TABLE[0], (4,), generator=generator, device="cuda")
+    grad[rows] = torch.randn(4, _TABLE[1], generator=generator, device="cuda").bfloat16()
+    grad[rows[0]] = -0.0
+    for optimizer, p in zip(optimizers, params, strict=True):
+        p.grad = grad.clone()
+        if step % 2 or step == 5:
+            optimizer.defer_grad_scale(torch.tensor(math.inf if step == 5 else 0.3, device="cuda"))
+        flagged = step % 3 == 0 and hasattr(optimizer, "_touched_blocks")
+        if flagged:
+            optimizer.skip_next_step_if(torch.tensor(False, device="cuda"))
+        optimizer.step()
+        if flagged:
+            optimizer.settle_step(False)
+
+
+def _table_bits(optimizer, p) -> list[torch.Tensor]:
+    return [t.view(torch.int16) for t in (p.detach(), optimizer.state[p]["exp_avg"], optimizer.state[p]["exp_avg_sq"])]
+
+
+def _table_pair(weight_decay: float = 0.0):
+    """The same table under the skipping step and under one launch of the per-parameter kernel."""
+    torch.manual_seed(0)
+    start = (torch.randn(_TABLE) * 0.02).bfloat16()
+    start[7] = -0.0
+    params = [nn.Parameter(start.clone().cuda()) for _ in range(2)]
+    skipping = AdamWBF16([("table", params[0])], lr=1e-3, weight_decay=weight_decay, row_sparse=["table"])
+    oracle = PerParameterAdamWBF16([("table", params[1])], lr=1e-3, weight_decay=weight_decay)
+    return (skipping, oracle), params
+
+
+def test_untouched_blocks_are_skipped_bit_for_bit():
+    optimizers, params = _table_pair()
+    skipping, table = optimizers[0], params[0]
+    blocks = -(-table.numel() // 1024)
+    for step in range(1, 5):
+        _table_step(optimizers, params, step)
+        assert all(map(torch.equal, _table_bits(skipping, table), _table_bits(optimizers[1], params[1]))), step
+        flags = skipping._touched_blocks[table][0]
+        moments = torch.stack([skipping.state[table][key].flatten() for key in ("exp_avg", "exp_avg_sq")])
+        padded = nn.functional.pad(moments.view(torch.int16), (0, blocks * 1024 - table.numel()))
+        nonzero = padded.view(2, blocks, 1024).ne(0).any(dim=2).any(dim=0)
+        assert not (nonzero & (flags == 0)).any(), "a block with moments was left flagged untouched"
+        assert 0 < (flags == 0).sum() < blocks, f"step {step}: {(flags == 0).sum()} of {blocks} blocks untouched"
+    untouched = int((flags == 0).sum())
+    # A scale of infinity makes every zero gradient NaN: no block is a no-op, and none may be skipped.
+    _table_step(optimizers, params, 5)
+    assert all(map(torch.equal, _table_bits(skipping, table), _table_bits(optimizers[1], params[1])))
+    assert skipping._touched_blocks[table][0].all()
+    print(f"  PASSED: {untouched} of {blocks} blocks skipped at step 4, weights and moments bit-identical")
+
+
+def test_blocks_are_not_skipped_where_a_zero_gradient_moves_them():
+    """Under weight decay every block moves; moments the kernel did not write start all touched."""
+    optimizers, params = _table_pair(weight_decay=0.1)
+    for step in range(1, 4):
+        _table_step(optimizers, params, step)
+        assert all(map(torch.equal, _table_bits(optimizers[0], params[0]), _table_bits(optimizers[1], params[1])))
+    assert params[0] not in optimizers[0]._touched_blocks
+
+    optimizers, params = _table_pair()
+    _table_step(optimizers, params, 1)
+    resumed = AdamWBF16([("table", params[0])], lr=1e-3, weight_decay=0.0, row_sparse=["table"])
+    resumed.load_state_dict(copy.deepcopy(optimizers[0].state_dict()))
+    _table_step((resumed, optimizers[1]), params, 2)
+    assert resumed._touched_blocks[params[0]][0].all(), "a resumed state's blocks were taken as untouched"
+    resumed.state[params[0]]["exp_avg"].add_(0.0)
+    stale = resumed._touched_blocks[params[0]][0]
+    stale.zero_()
+    _table_step((resumed, optimizers[1]), params, 3)
+    assert resumed._touched_blocks[params[0]][0] is not stale, "flags outlived an in-place write to their moments"
+    assert all(map(torch.equal, _table_bits(resumed, params[0]), _table_bits(optimizers[1], params[1])))
+
+
 @gpu_test_main(exact_world_size=1, prefix="adamw_bf16", partial_state=False)
 def run(ctx) -> dict:
     print(f"CUDA device:     {torch.cuda.get_device_name(ctx.device)}")
@@ -592,6 +675,12 @@ def run(ctx) -> dict:
     )
     record_check(checks, "state_dict_roundtrip", test_state_dict_roundtrip)
     record_check(checks, "restore_replays_the_rounding", test_restore_replays_the_rounding)
+    record_check(checks, "untouched_blocks_are_skipped_bit_for_bit", test_untouched_blocks_are_skipped_bit_for_bit)
+    record_check(
+        checks,
+        "blocks_are_not_skipped_where_a_zero_gradient_moves_them",
+        test_blocks_are_not_skipped_where_a_zero_gradient_moves_them,
+    )
     return {"checks": checks}
 
 
