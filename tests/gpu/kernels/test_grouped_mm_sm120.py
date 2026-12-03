@@ -10,7 +10,13 @@ import torch.nn.functional as F
 
 from halo.kernels import grouped_mm as dispatch
 from halo.kernels.grouped_mm import grouped_mm, grouped_mm_with_bias, runs_sm120_kernel
-from halo.kernels.grouped_mm_sm120 import grouped_bias_grad, grouped_rows_mm, grouped_weight_grad
+from halo.kernels.grouped_mm_sm120 import (
+    BIAS_GRAD_CHUNK,
+    BIAS_GRAD_CHUNKED_ROWS,
+    grouped_bias_grad,
+    grouped_rows_mm,
+    grouped_weight_grad,
+)
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.rank_log import log
 
@@ -74,6 +80,21 @@ def test_the_bias_epilogue_and_its_gradient():
     assert torch.allclose(got_bias, want_bias, rtol=1e-4, atol=1e-2)
 
 
+def test_bias_gradient_summed_in_row_tiles_matches_the_per_group_sum():
+    """Past ``BIAS_GRAD_CHUNKED_ROWS`` rows: an empty group, groups under, on and one past a tile, and one group
+    holding most of the rows over several tiles, at a width off the column tile."""
+    torch.manual_seed(0)
+    group_rows = (0, 3, 5 * BIAS_GRAD_CHUNK + 77, BIAS_GRAD_CHUNK + 1, BIAS_GRAD_CHUNK, 700, 1, BIAS_GRAD_CHUNKED_ROWS)
+    ends = torch.tensor(group_rows, device="cuda").cumsum(0)
+    grad = torch.randn(sum(group_rows), 300, device="cuda", dtype=torch.bfloat16)
+    want = torch.stack(
+        [grad[end - rows : end].double().sum(0) for rows, end in zip(group_rows, ends.tolist(), strict=True)]
+    )
+    got = grouped_bias_grad(grad, ends.to(torch.int32), torch.float32)
+    assert torch.allclose(got.double(), want, rtol=1e-5, atol=1e-3)
+    assert torch.count_nonzero(got[0]) == 0
+
+
 def test_autograd_through_the_bias_function_matches_an_fp32_reference():
     """Output and all three gradients, against fp32 autograd over the per-group products."""
     a0, b0, grad, bias0 = _operands()
@@ -114,6 +135,11 @@ def run(ctx) -> dict:
         test_weight_gradient_matches_and_an_empty_group_gets_zero,
     )
     record_check(checks, "the_bias_epilogue_and_its_gradient", test_the_bias_epilogue_and_its_gradient)
+    record_check(
+        checks,
+        "bias_gradient_summed_in_row_tiles_matches_the_per_group_sum",
+        test_bias_gradient_summed_in_row_tiles_matches_the_per_group_sum,
+    )
     record_check(
         checks,
         "autograd_through_the_bias_function_matches_an_fp32_reference",
