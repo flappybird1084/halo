@@ -34,14 +34,16 @@ def runs_sm120_kernel(mat_a: torch.Tensor, mat_b: torch.Tensor, offs: torch.Tens
     )
 
 
-def _grouped_mm(mat_a: torch.Tensor, mat_b: torch.Tensor, offs: torch.Tensor | None) -> torch.Tensor:
-    """``F.grouped_mm`` for the two layouts the expert compute runs: ``[R, K] @ [G, K, N]`` and, for a weight
-    gradient, ``[K, R] @ [R, N] -> [G, K, N]``."""
+def _grouped_mm(
+    mat_a: torch.Tensor, mat_b: torch.Tensor, offs: torch.Tensor | None, weight: torch.Tensor | None = None
+) -> torch.Tensor:
+    """``F.grouped_mm`` for the two layouts the expert compute runs: ``[R, K] @ [G, K, N]`` and, for the gradient of
+    ``weight``, ``[K, R] @ [R, N] -> [G, K, N]``."""
     if runs_sm120_kernel(mat_a, mat_b, offs):
         if mat_b.dim() == 3:
             return grouped_rows_mm(mat_a, mat_b, offs)
         if mat_b.dim() == 2:
-            return grouped_weight_grad(mat_a.transpose(0, 1), mat_b, offs)
+            return grouped_weight_grad(mat_a.transpose(0, 1), mat_b, offs, weight=weight)
     return F.grouped_mm(mat_a, mat_b, offs=offs)
 
 
@@ -55,7 +57,7 @@ def grouped_mm_grads(mat_a, mat_b, grad_output, offs, needs_a: bool, needs_b: bo
         else:
             grad_output = grad_output.contiguous()
     grad_a = _grouped_mm(grad_output, mat_b.transpose(-2, -1), offs) if needs_a else None
-    grad_b = _grouped_mm(mat_a.transpose(-2, -1), grad_output, offs) if needs_b else None
+    grad_b = _grouped_mm(mat_a.transpose(-2, -1), grad_output, offs, weight=mat_b) if needs_b else None
     return grad_a, grad_b
 
 
