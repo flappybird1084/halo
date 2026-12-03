@@ -9,7 +9,7 @@ import torch
 import torch.nn.functional as F
 
 from halo.kernels.expert_gemm import expert_gemm
-from halo.kernels.grouped_mm import grouped_mm
+from halo.kernels.grouped_mm import grouped_mm, runs_sm120_kernel
 from halo.kernels.lowp.spec import LowpSpec
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import fro_rel_err
@@ -90,7 +90,13 @@ def test_empty_group_gradients_match_the_per_expert_loop():
 
     dx = (x.grad.float() - ref_x.grad.float()).abs().max().item()
     dw = (w.grad.float() - ref_w.grad.float()).abs().max().item()
-    assert dx == 0.0 and dw == 0.0, f"empty-group grads diverged from the loop: dx {dx:.3e}, dw {dw:.3e}"
+    # Torch's loop and its grouped kernel share cuBLAS and agree bit for bit. The SM120 Triton kernels sum in another
+    # order, so a gradient may land on the neighbouring bf16 value: 2**-7 of its magnitude at most.
+    tol_x = tol_w = 0.0
+    if runs_sm120_kernel(x, w, offs):
+        tol_x = 2.0**-7 * ref_x.grad.float().abs().max().item()
+        tol_w = 2.0**-7 * ref_w.grad.float().abs().max().item()
+    assert dx <= tol_x and dw <= tol_w, f"empty-group grads diverged from the loop: dx {dx:.3e}, dw {dw:.3e}"
     print(f"  backward vs loop: dx {dx:.1e} dw {dw:.1e} PASS")
 
 
