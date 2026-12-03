@@ -9,6 +9,7 @@ from typing import Any
 import torch
 from transformers.modeling_layers import GradientCheckpointingLayer
 
+from halo.env import env_float
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers
 from halo.models.introspection.unwrapping import base_transformers_model
 
@@ -157,11 +158,22 @@ def candidate_policies(num_layers: int) -> list[int]:
     return [*policies, 1]
 
 
+def plan_budget_fraction(ep_group_size: int) -> float:
+    """The device share a prediction may fill; ``HALO_GRADIENT_CHECKPOINTING_PLAN_BUDGET_FRACTION`` replaces it."""
+    default = EP_BUDGET_FRACTION if ep_group_size > 1 else DENSE_BUDGET_FRACTION
+    fraction = env_float("HALO_GRADIENT_CHECKPOINTING_PLAN_BUDGET_FRACTION", default)
+    if not 0.5 < fraction <= 0.95:
+        raise ValueError(
+            f"HALO_GRADIENT_CHECKPOINTING_PLAN_BUDGET_FRACTION={fraction} is outside (0.5, 0.95]: the plan predicts "
+            f"allocated bytes, and the device must also hold what the prediction misses. Unset it for {default}."
+        )
+    return fraction
+
+
 def plan_budget_bytes(step: StepMemory, total_device_bytes: int, ep_group_size: int) -> int:
     """The budget fraction net of the memory outside the allocator, scaled by the measured allocated-to-reserved ratio,
     since the device holds what the allocator reserves, fragmentation included."""
-    fraction = EP_BUDGET_FRACTION if ep_group_size > 1 else DENSE_BUDGET_FRACTION
-    device_share = int(total_device_bytes * fraction) - step.non_torch_bytes
+    device_share = int(total_device_bytes * plan_budget_fraction(ep_group_size)) - step.non_torch_bytes
     return device_share * step.peak // max(step.reserved_peak, step.peak)
 
 

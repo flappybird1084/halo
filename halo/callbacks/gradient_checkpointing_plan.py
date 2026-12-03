@@ -31,6 +31,7 @@ from halo.models.gradient_checkpointing_plan import (
     candidate_policies,
     fingerprint_mismatches,
     plan_budget_bytes,
+    plan_budget_fraction,
     plan_layers,
     predict_peak,
     recompute_floor_index,
@@ -420,6 +421,7 @@ def build_gradient_checkpointing_plan_callback(
         multimodal_rows=multimodal_rows,
     )
     reject_unplannable_run(context)
+    plan_budget_fraction(context.ep_group_size)  # an out-of-range fraction raises here, before training
     # The world MIN: one GPU model can report different totals (ECC mode, driver reservations).
     total_device_bytes = rank_min([torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory])[0]
     fingerprint = build_plan_fingerprint(

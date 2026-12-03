@@ -379,6 +379,13 @@ def test_resolve_policy_takes_the_least_recompute_that_fits_a_reserved_and_non_t
     assert plan_budget_bytes(step, 1000, ep_group_size=1) == 850
     assert plan_budget_bytes(step, 1000, ep_group_size=8) == 750
     assert plan_budget_bytes(_memory(non_torch_bytes=100), 1000, ep_group_size=1) == 750
+    # The env knob replaces either fraction, and a value that leaves the device no margin is refused.
+    knob = "HALO_GRADIENT_CHECKPOINTING_PLAN_BUDGET_FRACTION"
+    with mock.patch.dict(os.environ, {knob: "0.9"}):
+        assert plan_budget_bytes(step, 1000, ep_group_size=1) == plan_budget_bytes(step, 1000, ep_group_size=8) == 900
+    for refused in ("0.5", "0.96"):
+        with mock.patch.dict(os.environ, {knob: refused}), pytest.raises(ValueError, match=knob):
+            plan_budget_bytes(step, 1000, ep_group_size=1)
     # 25% fragmentation at the measured step: the device holds reserved bytes, so the allocated budget shrinks.
     assert plan_budget_bytes(_memory(reserved_peak=125), 1000, ep_group_size=1) == 680
 
