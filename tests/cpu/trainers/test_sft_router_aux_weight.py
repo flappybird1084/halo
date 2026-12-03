@@ -8,6 +8,7 @@ from datasets import Dataset
 from trl import SFTConfig
 
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.trainers import sft
 from halo.trainers.sft import DistributedSFTTrainer
 from tests.common.offline_grpo import make_offline_tokenizer
 from tests.common.parallelism import make_parallelism_config
@@ -135,3 +136,20 @@ def test_without_the_rescale_the_aux_loss_weighs_processes_times_window(tmp_path
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+def test_steps_unwrap_the_model_once_and_read_the_coefficient_live(tmp_path, monkeypatch):
+    """The unwrap walks every submodule, so a step must not repeat it; the config it lands on is still read per step."""
+    trainer = _trainer(tmp_path, 1, monkeypatch, **LOSS_PATHS["label_smoothing"])  # the trainer alone adds the term
+    unwraps = []
+    unwrap = sft.base_transformers_model
+    monkeypatch.setattr(sft, "base_transformers_model", lambda model: unwraps.append(model) or unwrap(model))
+    row = _row(trainer)
+    aux, _ = _aux(trainer, row)
+
+    loss, _ = _step(trainer, [row])
+    trainer.model.config.router_aux_loss_coef = 3 * COEF
+    reweighed, _ = _step(trainer, [row])
+
+    assert unwraps == [trainer.model]
+    assert reweighed - loss == pytest.approx(2 * COEF * aux, rel=1e-4)

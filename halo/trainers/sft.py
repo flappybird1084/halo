@@ -217,6 +217,14 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             if key in inputs:
                 inputs[key] = torch.nn.functional.pad(inputs[key], (0, pad_len), value=fill)
 
+    def _router_config(self, model):
+        """``model``'s base config, read live but unwrapped once per model: the unwrap walks every submodule."""
+        owner, config = getattr(self, "_router_config_of", (None, None))
+        if owner is not model:
+            config = base_transformers_model(model).config
+            self._router_config_of = (model, config)
+        return config
+
     def _weigh_router_aux_loss(self, model, loss, outputs, num_items_in_batch):
         """``coef x mean(aux)`` per optimizer step, ``coef x aux`` in an eval batch; HF's ``num_items_in_batch`` path
         would weigh the aux mean ``processes x accumulation`` times. The forward adds the term only when handed labels,
@@ -224,7 +232,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         aux = outputs.get("aux_loss") if isinstance(outputs, dict) else None
         if aux is None or num_items_in_batch is None:
             return loss
-        weighted = require_router_aux_loss_coef(base_transformers_model(model).config) * aux.to(loss.dtype)
+        weighted = require_router_aux_loss_coef(self._router_config(model)) * aux.to(loss.dtype)
         forward_added = weighted if self.label_smoother is None and self.compute_loss_func is None else 0.0
         target = weighted / self.current_gradient_accumulation_steps if model.training else weighted
         # The factor Trainer.compute_loss multiplies a loss by on the num_items_in_batch path.
