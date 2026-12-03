@@ -28,11 +28,6 @@ logger = logging.getLogger(__name__)
 
 SDPA_FLEX_SLIDING = "sdpa_flex_sliding"
 
-# Below this many queries a neutralized-sinks GptOss call keeps SDPA: the block-mask build, its host syncs and the
-# per-row launches cost more than the window saves (on SM120, 64 query / 8 KV heads of width 64: the op ties at 2,048,
-# a training step still loses there). A host-side length check, so the compiled kernel never sees a new guard.
-GPT_OSS_FLEX_MIN_QUERY_LEN = 2560
-
 # A call carrying any of these keeps SDPA.
 _SDPA_ONLY_KWARGS = ("s_aux", "softcap", "position_bias")
 
@@ -427,18 +422,6 @@ def flex_sliding_attention(
     """Mem-efficient-only causal global calls within the budget on matmul attention, masked causal calls on
     FlexAttention, wide-head ones past the budget on mem-efficient attention per document, the rest on ``sdpa``."""
     if kwargs.get("s_aux") is not None and _sinks_reset(module):
-        if query.shape[-2] < GPT_OSS_FLEX_MIN_QUERY_LEN:
-            return ALL_ATTENTION_FUNCTIONS["sdpa"](
-                module,
-                query,
-                key,
-                value,
-                attention_mask,
-                dropout=dropout,
-                scaling=scaling,
-                is_causal=is_causal,
-                **kwargs,
-            )
         # Neutralized GptOss sinks (dtype min) add a zero column to the softmax, so dropping them is exact as in SDPA.
         kwargs = {name: value for name, value in kwargs.items() if name != "s_aux"}
     boolean_mask = attention_mask is None or attention_mask.dtype == torch.bool
