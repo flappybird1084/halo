@@ -47,6 +47,7 @@ from halo.models.gradient_checkpointing_plan import (
     apply_checkpointing_policy,
     candidate_policies,
     checkpointed_layer_count,
+    is_layer_checkpointed,
     plan_budget_bytes,
     plan_layers,
     predict_peak,
@@ -231,7 +232,7 @@ def test_one_checkpointed_step_predicts_every_relaxed_policy_and_numerics_do_not
     model, optimizer, reading = _measured(kind, tracker)
     # The measuring step's early-stop-off recompute moves no peak.
     assert _train_step(model, optimizer, tracker) == reading.peak
-    for k in (CHECKPOINTING_OFF, 4, 2):
+    for k in (CHECKPOINTING_OFF, 4, 2, -3, -8):
         apply_checkpointing_policy(model, k)
         measured = _train_step(model, optimizer, tracker)
         predicted = predict_peak(reading, LAYERS, k)
@@ -243,7 +244,7 @@ def test_one_checkpointed_step_predicts_every_relaxed_policy_and_numerics_do_not
     reference = _enabled(kind)
     reference.load_state_dict(model.state_dict())
     loss_full, grads_full = _grads(reference)
-    for k in (CHECKPOINTING_OFF, 4, 2):
+    for k in (CHECKPOINTING_OFF, 4, 2, -3, -8):
         apply_checkpointing_policy(model, k)
         loss, grads = _grads(model)
         assert loss == loss_full and all(torch.equal(grads[n], grads_full[n]) for n in grads_full), k
@@ -255,7 +256,7 @@ def test_the_prediction_holds_under_gradient_accumulation(kind):
     micro-step's first recompute."""
     tracker = _LiveBytes()
     model, optimizer, reading = _measured(kind, tracker, accumulation=2)
-    for k in (CHECKPOINTING_OFF, 4, 2):
+    for k in (CHECKPOINTING_OFF, 4, 2, -3, -8):
         apply_checkpointing_policy(model, k)
         measured = _train_step(model, optimizer, tracker, accumulation=2)
         predicted = predict_peak(reading, LAYERS, k)
@@ -323,7 +324,7 @@ def test_the_plan_counts_and_sets_the_text_decoder_layers_on_every_family(name):
     for k in candidate_policies(text_layers):
         assert apply_checkpointing_policy(model, k) == checkpointed_layer_count(text_layers, k), k
         assert [layer.gradient_checkpointing for layer in layers] == [
-            k != CHECKPOINTING_OFF and i % k == 0 for i in range(text_layers)
+            is_layer_checkpointed(i, k) for i in range(text_layers)
         ], k
         assert all(m.gradient_checkpointing for m in others)
 
@@ -343,17 +344,20 @@ def _memory(**fields) -> StepMemory:
 
 def test_resolve_policy_takes_the_least_recompute_that_fits_a_reserved_and_non_torch_net_budget():
     step = _memory()
-    assert candidate_policies(LAYERS) == [CHECKPOINTING_OFF, 8, 4, 3, 2, 1]
-    # Past off every policy checkpoints at least an eighth of the layers.
-    assert candidate_policies(40) == [CHECKPOINTING_OFF, 8, 4, 3, 2, 1]
+    # A negative k checkpoints all but every k-th layer: at 8 layers 6 and 7, where every 2 checkpoints 4.
+    assert candidate_policies(LAYERS) == [CHECKPOINTING_OFF, 8, 4, 3, 2, -3, -8, 1]
+    assert [is_layer_checkpointed(i, -3) for i in range(LAYERS)] == [True, True, False] * 2 + [True, True]
+    # Past off every policy checkpoints at least an eighth of the layers, and before full leaves an eighth plain.
+    assert candidate_policies(40) == [CHECKPOINTING_OFF, 8, 4, 3, 2, -3, -4, -8, 1]
     assert candidate_policies(3) == [CHECKPOINTING_OFF, 3, 2, 1]
     assert candidate_policies(1) == [CHECKPOINTING_OFF, 1]
-    # Every step checkpoints more layers than the last; at 4, 5 and 9 layers two policies would checkpoint as many.
-    for layers, policies in {4: [4, 3], 5: [4, 2], 6: [4, 2], 9: [8, 4, 2]}.items():
+    # Every step checkpoints more layers than the last; a policy that would checkpoint as many as one before it is out.
+    for layers, policies in {4: [4, 3, -3], 5: [4, 2, -3], 6: [4, 2, -3, -4], 9: [8, 4, 2, -3, -4, -8]}.items():
         assert candidate_policies(layers) == [CHECKPOINTING_OFF, *policies, 1], layers
     for layers in range(1, 65):
         counts = [checkpointed_layer_count(layers, k) for k in candidate_policies(layers)]
         assert counts == sorted(set(counts)) and counts[-1] == layers and counts[1] >= layers / 8, layers
+        assert layers < 8 or counts[-2] >= layers - layers // 8 - 1, layers
     assert resolve_policy(step, LAYERS, 10**9) == (CHECKPOINTING_OFF, predict_peak(step, LAYERS, CHECKPOINTING_OFF))
     # off adds 8 * 10 to the head phase (170); every 4 checkpoints 2 layers: +60 -> head 150, backward 160.
     assert resolve_policy(step, LAYERS, 160) == (4, 160)
@@ -361,7 +365,9 @@ def test_resolve_policy_takes_the_least_recompute_that_fits_a_reserved_and_non_t
     # A floor bounds the choice from below and never relaxes what the budget needs.
     assert resolve_policy(step, LAYERS, 10**9, floor_index=1)[0] == 8
     assert resolve_policy(step, LAYERS, 160, floor_index=1)[0] == 4
-    assert resolve_policy(step, LAYERS, 10**9, floor_index=5)[0] == 1
+    assert resolve_policy(step, LAYERS, 10**9, floor_index=7)[0] == 1
+    # One plain layer fits where four do not: +10.
+    assert resolve_policy(step, LAYERS, 115) == (-8, 110)
     # The optimizer phase is the same under every policy, so it floors the prediction.
     assert predict_peak(_memory(peak=300), LAYERS, CHECKPOINTING_OFF) == 300
     assert plan_budget_bytes(step, 1000, ep_group_size=1) == 850
@@ -533,15 +539,15 @@ def _launch(tracker, output_dir: str, *, finish: bool, total_device_bytes: int =
     )
     _, flags = _drive(callback, "dense", tracker, output_dir, steps, finish=finish)
     every_n = callback.plan.every_n_layers
-    assert flags == [every_n != CHECKPOINTING_OFF and i % every_n == 0 for i in range(LAYERS)]  # it reached the layers
+    assert flags == [is_layer_checkpointed(i, every_n) for i in range(LAYERS)]  # it reached the layers
     return every_n
 
 
 def test_restarts_after_unfinished_runs_tighten_to_full_and_a_finished_run_lifts_the_floor(tmp_path):
     """The OOM-loop guard: each launch after an unfinished plan checkpoints at least one step more, down to full."""
     tracker, out = _LiveBytes(), str(tmp_path)
-    plans = [_launch(tracker, out, finish=False) for _ in range(7)]  # roomy: each measures off, then it crashes
-    assert plans == [CHECKPOINTING_OFF, 8, 4, 3, 2, 1, 1]
+    plans = [_launch(tracker, out, finish=False) for _ in range(9)]  # roomy: each measures off, then it crashes
+    assert plans == [CHECKPOINTING_OFF, 8, 4, 3, 2, -3, -8, 1, 1]
     assert _launch(tracker, out, finish=True) == 1
     assert json.loads((tmp_path / RUN_PLAN_FILE).read_text())["finished"]
     assert _launch(tracker, out, finish=False) == CHECKPOINTING_OFF

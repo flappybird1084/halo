@@ -218,7 +218,7 @@ def restore_recompute_floor(output_dir: str, fingerprint: dict, num_layers: int)
             logger.warning(
                 f"A run that left {path} ended before it finished training on its checkpointing plan (an OOM, a "
                 f"crash or a preemption), so this run checkpoints at least one step more: every_n_layers="
-                f"{candidate_policies(num_layers)[world_floor]} or tighter (0 = off, 1 = every layer). Delete the "
+                f"{candidate_policies(num_layers)[world_floor]} or tighter (0 = off, 1 = every layer, -k = all but every k-th). Delete the "
                 f"file on every node to plan without that floor."
             )
         elif mismatches:
@@ -360,7 +360,7 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         every_n, predicted = resolve_policy(world, self.context.num_layers, budget, floor_index)
         self.plan = GradientCheckpointingPlan(every_n_layers=every_n, fingerprint=self.context.fingerprint)
         agree_plan(self.plan)
-        apply_checkpointing_policy(model, every_n)
+        checkpointed = apply_checkpointing_policy(model, every_n)
         save_gradient_checkpointing_plan(args.output_dir, self.plan)
         if is_global_main_process():
             gib = 2**30
@@ -370,7 +370,8 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
                 else ""
             )
             logger.info(
-                f"Checkpointing plan at step {state.global_step}: every_n_layers={every_n} (0 = off{floor}), "
+                f"Checkpointing plan at step {state.global_step}: every_n_layers={every_n} ({checkpointed} of "
+                f"{self.context.num_layers} layers checkpointed; 0 = off, -k = all but every k-th{floor}), "
                 f"predicted peak {predicted / gib:.2f} GiB allocated against a {budget / gib:.2f} GiB budget (fully "
                 f"checkpointed: peak {world.peak / gib:.2f} GiB, reserved {world.reserved_peak / gib:.2f} GiB, one "
                 f"layer's activations {world.layer_recompute_bytes / gib:.3f} GiB)."
