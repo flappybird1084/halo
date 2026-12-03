@@ -788,6 +788,31 @@ def test_the_callback_prices_the_backward_phase_at_its_own_pre_optimizer_mark(tm
     assert callback.plan.every_n_layers == CHECKPOINTING_OFF
 
 
+@pytest.mark.parametrize("case", ["frees a layer", "frees none", "all plain already"])
+def test_the_plan_takes_the_lean_moe_backward_state_only_where_it_frees_a_layer_from_recompute(tmp_path, case):
+    reading = _measured("dense", _LiveBytes())[2]
+    held = reading.layer_recompute_bytes - reading.layer_input_bytes
+    # The budget every-4 just fits on the full saved set; a third of a plain layer freed fits a lighter policy.
+    budget = 2**40 if case == "all plain already" else predict_peak(reading, LAYERS, 4)
+    saving = 16 if case == "frees none" else held // 3
+    lean_reading = dataclasses.replace(reading, layer_recompute_bytes=reading.layer_recompute_bytes - saving)
+    full_plan, lean_plan = (resolve_policy(step, LAYERS, budget)[0] for step in (reading, lean_reading))
+    policies = candidate_policies(LAYERS)
+    frees = case == "frees a layer"
+    assert (policies.index(lean_plan) < policies.index(full_plan)) == frees
+    tracker = _LiveBytes()
+    callback = GradientCheckpointingPlanCallback(
+        _CLEAN, total_device_bytes=int(budget / DENSE_BUDGET_FRACTION) + 1, reader=_reader(tracker)
+    )
+    with mock.patch.object(plan_callback.expert_ffn_sm120, "take_plain_layer_saving", lambda: saving):
+        _drive(callback, "dense", tracker, str(tmp_path), 3)
+    try:
+        assert callback.plan.every_n_layers == (lean_plan if frees else full_plan)
+        assert plan_callback.expert_ffn_sm120.lean_backward_enabled() == frees
+    finally:
+        plan_callback.expert_ffn_sm120.plan_lean_backward(False)
+
+
 def test_unpacked_rows_run_a_larger_micro_batch_fully_checkpointed_and_plan_again_from_it(tmp_path):
     """Short rows relax to off under a budget the long rows do not fit: the first long step must not run on the short
     rows' plan, and the plan after it is the one a launch measuring long rows resolves."""

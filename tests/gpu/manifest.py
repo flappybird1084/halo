@@ -577,6 +577,7 @@ MANIFEST: dict[str, TestSpec] = {
     "kernels/test_block_sparse_attention.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=900),
     "kernels/test_grouped_mm_sm120.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "gptoss"), timeout=600),
     "kernels/test_weight_grad_norms.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "gptoss"), timeout=600),
+    "kernels/test_expert_ffn_sm120.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "gptoss"), timeout=600),
     "kernels/test_gated_residual_kernels.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "qwen3"), timeout=900),
     "kernels/test_fla_l2norm_constant_nb.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "qwen3"), timeout=900),
     "kernels/test_sdpa_flex_sliding.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=900),

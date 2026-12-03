@@ -7,9 +7,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
+from halo.kernels import expert_ffn_sm120
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
 from halo.kernels.grouped_mm import grouped_mm_with_bias, runs_sm120_kernel
 from halo.kernels.moe_permute import MoEExpertBiasGather
+from halo.kernels.moe_route_sort import sort_routing_by_expert
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR
 from halo.models.moe.expert_layout import split_interleaved_gate_up
 from halo.models.moe.family_specs import GPT_OSS
@@ -136,6 +138,48 @@ class EPGptOssMoELayer(EPMoELayerBase):
 
     def _deinterleaved_gate_up_attrs(self) -> tuple[str, str]:
         return ("gate_proj_gmm", "up_proj_gmm") if hasattr(self, "gate_proj_gmm") else ("gate_proj", "up_proj")
+
+    def _compute_experts_grouped(
+        self,
+        tokens: torch.Tensor,
+        experts: torch.Tensor,
+        weights: torch.Tensor,
+        output_dtype: torch.dtype,
+        *,
+        recv_counts: tuple[int, ...] | None,
+    ) -> torch.Tensor:
+        """Through :func:`~halo.kernels.expert_ffn_sm120.lean_expert_ffn` where its kernels serve this layer and it is
+        enabled, bit for bit the base path; at ``ep_size`` 1 only, the one layout whose warm-up covers it."""
+        attrs = (*self._deinterleaved_gate_up_attrs(), "down_proj")
+        banks = [getattr(self, attr).to(output_dtype) for attr in attrs]
+        biases = [getattr(self, f"{attr}_bias", None) for attr in attrs]
+        serves = (
+            self.ep_size == 1
+            and self.expert_tp_size == 1
+            and fused_glu_enabled()
+            and None not in biases
+            and (self._lowp is None or not self._lowp.enabled)
+            and not (self._expert_adapters_enabled and self._expert_lora_attrs)
+            and runs_sm120_kernel(tokens, banks[0], experts)
+        )
+        if serves and not expert_ffn_sm120.lean_backward_enabled():
+            # The sorted tokens and the combine, less the tokens themselves where the router does not hold them.
+            saved_rows = 2 * experts.numel() - tokens.shape[0] * self._fp32_router_input
+            expert_ffn_sm120.offer_plain_layer_saving(saved_rows * tokens.shape[1] * tokens.element_size())
+        if not serves or not expert_ffn_sm120.lean_backward_enabled():
+            return super()._compute_experts_grouped(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
+        sorted_token_idx, sorted_weights, _, offs, inv_map = sort_routing_by_expert(
+            experts, weights, self.experts_per_rank, None
+        )
+        return expert_ffn_sm120.lean_expert_ffn(
+            tokens,
+            (*banks, *(bias.to(output_dtype) for bias in biases)),
+            self._gptoss_glu,
+            sorted_weights.to(output_dtype),
+            sorted_token_idx,
+            inv_map,
+            offs,
+        )
 
     def _grouped_expert_ffn(
         self,
