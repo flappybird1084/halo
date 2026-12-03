@@ -10,6 +10,7 @@ from torch.distributed.checkpoint.state_dict import _init_optim_state
 
 from halo.kernels.lowp.quantization import cached_fake_quant
 from halo.optimizers.adamw_bf16 import AdamWBF16
+from halo.optimizers.compact_moments import decode_first_moment, decode_second_moment
 from halo.optimizers.flash_adamw import build_flash_adamw_optimizer
 from halo.optimizers.muon import build_muon_optimizer
 from tests.common.adamw_bf16_reference import PerParameterAdamWBF16
@@ -649,6 +650,72 @@ def test_blocks_are_not_skipped_where_a_zero_gradient_moves_them():
     assert all(map(torch.equal, _table_bits(resumed, params[0]), _table_bits(optimizers[1], params[1])))
 
 
+def test_one_byte_moments_hold_the_step_s_moments_unbiased():
+    """One fused step from zero state under a clip scale, against the moments in fp64: each stored value within a grid
+    step of its own, the first moment unbiased in value and the second in its fourth root."""
+    torch.manual_seed(0)
+    p = nn.Parameter((torch.randn(1031, 1027, device="cuda") * 0.02).bfloat16())
+    start = p.detach().clone()
+    optimizer = AdamWBF16([("w", p)], lr=1e-3, weight_decay=0.0, moment_bits=8)
+    p.grad = (torch.randn_like(p, dtype=torch.float32) * torch.logspace(-7, -2, p.shape[1], device="cuda")).bfloat16()
+    optimizer.defer_grad_scale(torch.tensor(0.3, device="cuda"))
+    optimizer.step()
+    state = optimizer.state[p]
+    assert state["exp_avg"].dtype == state["exp_avg_sq"].dtype == torch.uint8
+    grad = (p.grad.float() * torch.tensor(0.3, device="cuda").bfloat16().float()).bfloat16().double()
+    m, v = 0.1 * grad, 0.001 * grad * grad
+    stored_m = decode_first_moment(state["exp_avg"]).double()
+    stored_v = decode_second_moment(state["exp_avg_sq"]).double()
+    assert ((stored_m - m).abs() <= 0.2501 * m.abs() + 2.0**-32).all()
+    assert abs((((stored_m - m) * m.sign()).sum() / m.abs().sum()).item()) < 2e-3
+    settled = v > 1e-15  # past the equal steps under 2^-14
+    root_ratio = (stored_v / v).pow(0.25)[settled]
+    assert ((root_ratio - 1).abs() <= 0.0626).all()
+    assert abs(root_ratio.mean().item() - 1) < 3e-4, root_ratio.mean().item()
+    assert not state["exp_avg_sq"][grad == 0].any() and state["exp_avg_sq"][settled].all()
+    assert (p.detach() != start).float().mean() > 0.05
+    print(f"  PASSED: 8-bit moments, mean stored/true v**0.25 {root_ratio.mean().item():.5f}")
+
+
+def _train_quadratic(moment_bits: int, row_sparse: bool = False) -> tuple[list[float], list[torch.Tensor]]:
+    torch.manual_seed(0)
+    target = torch.randn(512, 300, device="cuda")
+    weight = nn.Parameter((torch.randn(512, 300, device="cuda") * 0.5).bfloat16())
+    optimizer = AdamWBF16(
+        [("w", weight)], lr=1e-2, weight_decay=0.0, moment_bits=moment_bits, row_sparse=["w"] if row_sparse else []
+    )
+    losses = []
+    for step in range(80):
+        rows = torch.arange(step % 7, 512, 7, device="cuda")
+        loss = (weight[rows].float() - target[rows]).pow(2).mean()
+        optimizer.zero_grad()
+        loss.backward()
+        if step % 2:
+            optimizer.defer_grad_scale(torch.tensor(0.5, device="cuda"))
+        if step % 3 == 0:
+            optimizer.skip_next_step_if(torch.tensor(False, device="cuda"))
+        optimizer.step()
+        if step % 3 == 0:
+            optimizer.settle_step(False)
+        losses.append(loss.item())
+    state = optimizer.state[weight]
+    return losses, [weight.detach().view(torch.int16), state["exp_avg"], state["exp_avg_sq"]]
+
+
+def test_one_byte_moments_train_as_bf16_moments_and_keep_the_block_skip_exact():
+    """Rows that take turns holding a gradient, clipped and flagged on some steps. The untouched-block skip stays a
+    no-op on one-byte moments, whose zero is the byte 0."""
+    compact, bits = _train_quadratic(8)
+    wide, _ = _train_quadratic(16)
+    skipping, skipped_bits = _train_quadratic(8, row_sparse=True)
+    assert all(map(torch.equal, bits, skipped_bits)) and compact == skipping
+    assert compact[-1] < 0.8 * compact[0]
+    late = slice(60, 80)
+    ratio = sum(compact[late]) / sum(wide[late])
+    assert abs(ratio - 1) < 0.02, ratio
+    print(f"  PASSED: 8-bit over bf16 moments, loss of steps 61..80 x{ratio:.4f}; block skip bit-identical")
+
+
 @gpu_test_main(exact_world_size=1, prefix="adamw_bf16", partial_state=False)
 def run(ctx) -> dict:
     print(f"CUDA device:     {torch.cuda.get_device_name(ctx.device)}")
@@ -676,6 +743,16 @@ def run(ctx) -> dict:
     record_check(checks, "state_dict_roundtrip", test_state_dict_roundtrip)
     record_check(checks, "restore_replays_the_rounding", test_restore_replays_the_rounding)
     record_check(checks, "untouched_blocks_are_skipped_bit_for_bit", test_untouched_blocks_are_skipped_bit_for_bit)
+    record_check(
+        checks,
+        "one_byte_moments_hold_the_step_s_moments_unbiased",
+        test_one_byte_moments_hold_the_step_s_moments_unbiased,
+    )
+    record_check(
+        checks,
+        "one_byte_moments_train_as_bf16_moments_and_keep_the_block_skip_exact",
+        test_one_byte_moments_train_as_bf16_moments_and_keep_the_block_skip_exact,
+    )
     record_check(
         checks,
         "blocks_are_not_skipped_where_a_zero_gradient_moves_them",

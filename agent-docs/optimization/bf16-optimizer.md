@@ -43,6 +43,33 @@ The compiled FMA association of an element depends on its register, so a launch 
 
 An embedding table (`nn.Embedding` weight) steps in a launch of its own that skips untouched blocks. Without weight decay, a block whose moments are zero and whose gradient is zero is written back bit for bit by the step, so the kernel reads only its gradient and moves on; a byte per block, set by the kernel once it steps the block, records which blocks still have zero moments. Most rows of a 201k-row vocabulary are never read by a run's batches, so most of the table's 14 B/element pass is not made. The flags are not checkpointed: a resumed state, or moments written by anything but the kernel, start all touched. `HALO_ADAMW_SKIP_UNTOUCHED_BLOCKS=0` turns it off.
 
+## One-byte moments
+
+`HALO_ADAMW_MOMENT_BITS=8` (default 16) holds the two moments of every bf16 parameter in one byte each. The fused step then reads and writes 10 B per parameter instead of 14 B, and the optimizer state is 2 B per parameter instead of 4 B. **This is a lower-precision optimizer state, not an exact optimization: the weights follow a different trajectory, within rounding noise of the bf16-moment one. It is opt-in, and a result measured with it must name it.** fp32 parameters keep fp32 moments.
+
+Both moments are minifloats rounded stochastically; nearest rounding would freeze a second moment that changes by 0.1% a step under a grid 12% wide.
+
+| Moment | Stored | Code | Range | Rounding |
+|---|---|---|---|---|
+| First, `exp_avg` | the value | sign, 5-bit exponent, 2-bit mantissa | 0, then steps of 2^-32 up to 2^-30, then 4 values per octave up to 1.75 | unbiased in the value |
+| Second, `exp_avg_sq` | its fourth root | 4-bit exponent, 4-bit mantissa | 0, then steps of 2^-18 up to 2^-14, then 16 values per octave of the root (1/8 to 1/4 apart in `v`) up to 1.9375, `v` = 14 | unbiased in the fourth root |
+
+A magnitude past the top of a range saturates there: gradients clipped to norm 1 stay under both. A second moment under the smallest step (a root under 2^-18, a gradient near 1e-10) rounds to it or to 0; its square root is under AdamW's default `eps` either way. Byte 0 is exactly 0 in both codes, so a fresh state is zeros and the [untouched-block skip](#fused-launch) stays exact.
+
+The second moment is the one place a bias can enter, because the step multiplies by `v ** -0.5`. Rounding `v` itself unbiased spreads each element's `v` around its true value, and the mean of `v ** -0.5` over that spread is high by 3/8 of the relative variance: an effective learning rate that reads high and keeps growing with the steps. Rounding `v ** -0.5` unbiased overshoots as far the other way. Rounding the fourth root unbiased cancels the two once the moment has settled, and leaves a small positive transient before. Element-level simulation of the kernel's recursion (`beta2` 0.999, gradients of mean 0 or of mean equal to their deviation, 100k elements, the step reading the un-rounded value as the kernel does):
+
+| Second moment in 8 bits | Rate bias, steps 2 to 25 | to 100 | to 200 | to 1,000 | to 4,000 |
+|---|---|---|---|---|---|
+| 2-bit mantissa, unbiased in `v` | +0.65 to +0.70% | +1.6 to +1.7% | +2.1 to +2.2% | +2.7% | +2.8 to +3.0% |
+| 3-bit mantissa of `v ** -0.5`, unbiased in it | -0.32 to -0.36% | not run | -1.4 to -1.5% | -2.2 to -2.3% | -2.6 to -2.7% |
+| **Fourth root, 4-bit mantissa, unbiased in it** | **+0.17 to +0.18%** | **+0.31 to +0.35%** | **+0.34 to +0.38%** | **+0.17 to +0.18%** | **+0.08 to +0.13%** |
+
+So the stored format bounds the learning-rate bias under 0.4% at every length simulated. Each element's own step size also scatters around its true value by a standard deviation of 9% at 25 steps and 14% at 1,000; the weight's own stochastic rounding at a learning rate of 1e-5 is several times that per step. The first moment enters the step linearly, so its unbiased rounding adds noise (8% a store) and no bias.
+
+Not measured: a GPU training run. The numbers above are simulations on CPU; the loss comparison on a pretrained reference row is the check to run before relying on this mode.
+
+The noise is the step's own: each element's 32 Philox bits give the second moment and the weight 16 each, and the first moment takes their exclusive-or, which is independent of either one alone. A state dict holds the codes as `uint8` under the usual `exp_avg` and `exp_avg_sq` keys. torch's `load_state_dict` casts state tensors to their parameter's dtype, which would silently turn codes into the floats 0 to 255, so `AdamWBF16.load_state_dict` restores the codes as saved and refuses a state of the other width, as does a step that finds one. The two formats do not convert. The build line names the mode: `8-bit moments (HALO_ADAMW_MOMENT_BITS=8: lower-precision optimizer state)`.
+
 ## Clipping and skipping inside the step
 
 `defer_grad_scale(coef)` hands the step a device scalar that the kernel multiplies into each gradient as it reads it. The EP clip uses it in place of a `_foreach_mul_` over every gradient, whose fp32-scalar-on-bf16 form runs one unvectorized kernel per parameter. It does so whenever the optimizer exposes the hook and the optimizer's parameters with gradients are exactly the clipped ones. The gradients stay unscaled until the step, and `zero_grad` drops a scale no step consumed. So a `TrainerCallback.on_pre_optimizer_step`, which Hugging Face documents as running after clipping, sees the unclipped gradients. The reported `grad_norm` is the pre-clip norm either way.
