@@ -14,6 +14,7 @@ from halo.optimizers.flash_adamw import build_flash_adamw_optimizer
 from halo.optimizers.muon import build_muon_optimizer
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.optimizer_state import assert_optimizer_state_bit_exact
+from tests.gpu.optimizers import test_adamw_bf16_fused as fused_launch
 
 
 class FFNBlock(nn.Module):
@@ -566,6 +567,20 @@ def test_restore_replays_the_rounding():
     print("  PASSED: restored optimizers round as the uninterrupted run did")
 
 
+def test_fused_launch_matches_per_parameter_launches():
+    """On one GPU, at the launch width its capability takes (256 on sm_100/103/120): the kernel, a stepped and a
+    resumed optimizer, the skip flag, and the 399 shards of Qwen3-8B at 64 ranks."""
+    fused_launch.test_fused_kernel_matches_per_parameter_kernel()
+    fused_launch.test_step_matches_per_parameter_optimizer()
+    fused_launch.test_resumed_state_matches()
+    fused_launch.test_device_skip_is_exact()
+    metrics: dict = {}
+    shards = fused_launch._fsdp_shards(64, 36, embeddings=True)
+    found = fused_launch._scale_mismatches("qwen3_8b_fsdp64", shards, metrics)
+    assert not found, found[:20]
+    print(f"  PASSED: fused launch bit-identical to per-parameter launches; {metrics}")
+
+
 @gpu_test_main(exact_world_size=1, prefix="adamw_bf16", partial_state=False)
 def run(ctx) -> dict:
     print(f"CUDA device:     {torch.cuda.get_device_name(ctx.device)}")
@@ -592,6 +607,9 @@ def run(ctx) -> dict:
     )
     record_check(checks, "state_dict_roundtrip", test_state_dict_roundtrip)
     record_check(checks, "restore_replays_the_rounding", test_restore_replays_the_rounding)
+    record_check(
+        checks, "fused_launch_matches_per_parameter_launches", test_fused_launch_matches_per_parameter_launches
+    )
     return {"checks": checks}
 
 
