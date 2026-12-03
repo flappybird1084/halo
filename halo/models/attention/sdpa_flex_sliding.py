@@ -203,20 +203,19 @@ def _block_sparse_attention(
     kernel_options = _SM100_SLIDING_KERNEL_OPTIONS if tuned else None
     rows = zip(_padded_rows(query), _padded_rows(key), _padded_rows(value), block_masks, strict=True)
     with torch.set_grad_enabled(records_grad), torch.autocast(query.device.type, enabled=False):
-        out = torch.cat(
-            [
-                _compiled_flex(
-                    q,
-                    k,
-                    v,
-                    block_mask=block_mask,
-                    scale=scaling,
-                    enable_gqa=query.shape[1] != key.shape[1],
-                    kernel_options=kernel_options,
-                )
-                for q, k, v, block_mask in rows
-            ]
-        )
+        outs = [
+            _compiled_flex(
+                q,
+                k,
+                v,
+                block_mask=block_mask,
+                scale=scaling,
+                enable_gqa=query.shape[1] != key.shape[1],
+                kernel_options=kernel_options,
+            )
+            for q, k, v, block_mask in rows
+        ]
+    out = outs[0] if len(outs) == 1 else torch.cat(outs)  # cat copies even a single row
     return out[:, :, :q_len].transpose(1, 2).contiguous()
 
 
