@@ -127,18 +127,23 @@ def interval_block_mask(first: torch.Tensor, last: torch.Tensor, kv_len: int) ->
 
 
 def row_block_masks(attention_mask: torch.Tensor) -> list[BlockMask] | None:
-    """``None`` when a row allows some query a non-contiguous set of keys, left to SDPA. Built once per mask."""
+    """One per row; rows holding the same mask (an unpadded batch; one host read tells) share one object. ``None``
+    when a row allows some query a non-contiguous set of keys, left to SDPA. Built once per mask."""
     masks = getattr(attention_mask, _BLOCK_MASKS_ATTR, None)
     if masks is not None:
         return masks or None
     kv_len = attention_mask.shape[-1]
     masks = []
-    for row in attention_mask.to(torch.bool):
+    rows = attention_mask.to(torch.bool)
+    shared = rows.shape[0] > 1 and bool((rows[1:] == rows[:1]).all())
+    for row in rows[:1] if shared else rows:
         intervals = key_intervals(row[0])
         if intervals is None:
             masks = []
             break
         masks.append(interval_block_mask(*intervals, kv_len))
+    if shared:
+        masks *= rows.shape[0]
     setattr(attention_mask, _BLOCK_MASKS_ATTR, masks)
     return masks or None
 
