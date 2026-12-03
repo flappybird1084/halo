@@ -8,7 +8,13 @@ import torch.nn.functional as F
 
 from halo.kernels import grouped_mm as dispatch
 from halo.kernels.grouped_mm import grouped_mm, grouped_mm_with_bias, runs_sm120_kernel
-from halo.kernels.grouped_mm_sm120 import grouped_bias_grad, grouped_rows_mm, grouped_weight_grad
+from halo.kernels.grouped_mm_sm120 import (
+    BIAS_GRAD_CHUNK,
+    BIAS_GRAD_CHUNKED_ROWS,
+    grouped_bias_grad,
+    grouped_rows_mm,
+    grouped_weight_grad,
+)
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12,
@@ -74,6 +80,21 @@ def test_the_bias_epilogue_and_its_gradient(operands):
     want_bias = torch.stack(_per_group(lambda g, s, e: grad[s:e].float().sum(0)))
     got_bias = grouped_bias_grad(grad, _offs(), torch.float32)
     assert torch.allclose(got_bias, want_bias, rtol=1e-4, atol=1e-2)
+
+
+def test_bias_gradient_summed_in_row_tiles_matches_the_per_group_sum():
+    """Past ``BIAS_GRAD_CHUNKED_ROWS`` rows: an empty group, groups under, on and one past a tile, and one group
+    holding most of the rows over several tiles, at a width off the column tile."""
+    torch.manual_seed(0)
+    group_rows = (0, 3, 5 * BIAS_GRAD_CHUNK + 77, BIAS_GRAD_CHUNK + 1, BIAS_GRAD_CHUNK, 700, 1, BIAS_GRAD_CHUNKED_ROWS)
+    ends = torch.tensor(group_rows, device="cuda").cumsum(0)
+    grad = torch.randn(sum(group_rows), 300, device="cuda", dtype=torch.bfloat16)
+    want = torch.stack(
+        [grad[end - rows : end].double().sum(0) for rows, end in zip(group_rows, ends.tolist(), strict=True)]
+    )
+    got = grouped_bias_grad(grad, ends.to(torch.int32), torch.float32)
+    assert torch.allclose(got.double(), want, rtol=1e-5, atol=1e-3)
+    assert torch.count_nonzero(got[0]) == 0
 
 
 def test_autograd_through_the_bias_function_matches_an_fp32_reference(operands):

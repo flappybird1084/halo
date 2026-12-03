@@ -9,6 +9,27 @@ import triton
 import triton.language as tl
 
 
+@triton.jit
+def _row_tile(offs_ptr, tile, GROUPS: tl.constexpr, BLOCK_M: tl.constexpr):
+    """``(group, first row, group end)`` of row tile ``tile``, the groups' tiles of ``BLOCK_M`` rows numbered in group
+    order; group -1 and no rows past the last group's tiles."""
+    group = -1
+    row_begin = 0
+    row_end = 0
+    tiles_before = 0
+    group_start = 0
+    for g in range(GROUPS):
+        group_end = tl.load(offs_ptr + g)
+        tiles = tl.cdiv(group_end - group_start, BLOCK_M)
+        hit = (tile >= tiles_before) & (tile < tiles_before + tiles)
+        group = tl.where(hit, g, group)
+        row_begin = tl.where(hit, group_start + (tile - tiles_before) * BLOCK_M, row_begin)
+        row_end = tl.where(hit, group_end, row_end)
+        tiles_before += tiles
+        group_start = group_end
+    return group, row_begin, row_end
+
+
 @triton.jit(do_not_specialize=["rows"])
 def _grouped_rows_kernel(
     a_ptr,
@@ -36,21 +57,7 @@ def _grouped_rows_kernel(
     """``C[rows of g] = A[rows of g] @ B[g] (+ bias[g])``: one program per (row tile of one group, column tile).
     Programs past the last group's tiles exit."""
     pid_n = tl.program_id(0)
-    pid_m = tl.program_id(1)
-    group = -1
-    row_begin = 0
-    row_end = 0
-    tiles_before = 0
-    group_start = 0
-    for g in range(GROUPS):
-        group_end = tl.load(offs_ptr + g)
-        tiles = tl.cdiv(group_end - group_start, BLOCK_M)
-        hit = (pid_m >= tiles_before) & (pid_m < tiles_before + tiles)
-        group = tl.where(hit, g, group)
-        row_begin = tl.where(hit, group_start + (pid_m - tiles_before) * BLOCK_M, row_begin)
-        row_end = tl.where(hit, group_end, row_end)
-        tiles_before += tiles
-        group_start = group_end
+    group, row_begin, row_end = _row_tile(offs_ptr, tl.program_id(1), GROUPS, BLOCK_M)
     if group >= 0:
         offs_m = (row_begin + tl.arange(0, BLOCK_M)).to(tl.int64)
         offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -127,14 +134,29 @@ def _grouped_weight_grad_kernel(
 
 @triton.jit
 def _grouped_bias_grad_kernel(
-    g_ptr, c_ptr, offs_ptr, N, stride_gm, stride_gn, stride_ce, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr
+    g_ptr,
+    c_ptr,
+    offs_ptr,
+    N,
+    stride_gm,
+    stride_gn,
+    stride_ce,
+    GROUPS: tl.constexpr,
+    CHUNK: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
 ):
-    """``C[g] = sum of G[rows of g]``, ``[N]`` per group in fp32: one program per (group, column tile)."""
+    """``C[g] = sum of G[rows of g]``, ``[N]`` per group in fp32: one program per (group, column tile). Under ``CHUNK``
+    a program instead sums one tile of ``CHUNK`` rows of one group, ``C`` holding a row per :func:`_row_tile` tile."""
     group = tl.program_id(0)
     offs_n = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
     mask_n = offs_n < N
-    start = tl.load(offs_ptr + group - 1, mask=group > 0, other=0)
-    end = tl.load(offs_ptr + group)
+    if CHUNK:
+        _, start, end = _row_tile(offs_ptr, group, GROUPS, CHUNK)
+        end = tl.minimum(start + CHUNK, end)
+    else:
+        start = tl.load(offs_ptr + group - 1, mask=group > 0, other=0)
+        end = tl.load(offs_ptr + group)
     acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
     for m in range(start, end, BLOCK_M):
         offs_m = (m + tl.arange(0, BLOCK_M)).to(tl.int64)
@@ -152,6 +174,10 @@ ROWS_CONFIG = (128, 128, 32, 4, 3)
 # For a K-contiguous B (the transposed weight of the input gradient), a deeper K tile: 1.5x at 1k tokens, even past 4k.
 ROWS_K_CONTIGUOUS_CONFIG = (128, 128, 64, 4, 2)
 WEIGHT_GRAD_CONFIG = (32, 128, 128, 4, 3)
+# Rows one bias-gradient program sums. Past BIAS_GRAD_CHUNKED_ROWS rows in all, each group's rows are summed in tiles
+# of this many and the tiles then reduced, so a group holding most of the rows is not one program's serial loop.
+BIAS_GRAD_CHUNK = 1024
+BIAS_GRAD_CHUNKED_ROWS = 8192
 
 
 def grouped_rows_mm(
@@ -222,11 +248,31 @@ def grouped_weight_grad(a: torch.Tensor, grad: torch.Tensor, offs: torch.Tensor,
     return out
 
 
-def grouped_bias_grad(grad: torch.Tensor, offs: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
-    """The gradient of a per-group bias: the sum of each group's rows of ``grad``, ``[G, N]``."""
+def _group_row_sums(grad: torch.Tensor, offs: torch.Tensor, dtype: torch.dtype, chunk: int = 0) -> torch.Tensor:
     n, groups = grad.shape[1], offs.shape[0]
-    out = torch.empty((groups, n), device=grad.device, dtype=dtype)
-    _grouped_bias_grad_kernel[(groups, triton.cdiv(n, 256))](
-        grad, out, offs, n, grad.stride(0), grad.stride(1), out.stride(0), BLOCK_M=32, BLOCK_N=256, num_warps=4
+    out_rows = triton.cdiv(grad.shape[0], chunk) + groups if chunk else groups
+    out = torch.empty((out_rows, n), device=grad.device, dtype=dtype)
+    _grouped_bias_grad_kernel[(out_rows, triton.cdiv(n, 256))](
+        grad,
+        out,
+        offs,
+        n,
+        grad.stride(0),
+        grad.stride(1),
+        out.stride(0),
+        GROUPS=groups,
+        CHUNK=chunk,
+        BLOCK_M=32,
+        BLOCK_N=256,
+        num_warps=4,
     )
     return out
+
+
+def grouped_bias_grad(grad: torch.Tensor, offs: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """The gradient of a per-group bias: the sum of each group's rows of ``grad``, ``[G, N]``, accumulated in fp32."""
+    if grad.shape[0] <= BIAS_GRAD_CHUNKED_ROWS:
+        return _group_row_sums(grad, offs, dtype)
+    tiles = (torch.diff(offs, prepend=offs.new_zeros(1)) + (BIAS_GRAD_CHUNK - 1)) // BIAS_GRAD_CHUNK
+    tile_sums = _group_row_sums(grad, offs, torch.float32, BIAS_GRAD_CHUNK)
+    return _group_row_sums(tile_sums, torch.cumsum(tiles, 0, dtype=torch.int32), dtype)
