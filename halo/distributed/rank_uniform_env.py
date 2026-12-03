@@ -17,7 +17,7 @@ from halo.distributed.expert_parallel.deepep.settings import (
     EP_CAPACITY_DEDUP,
 )
 from halo.distributed.grad_reduce import GRAD_BUCKET_MB
-from halo.env import fs_probe_timeout, nccl_timeout, store_timeout, weight_sync_gather_ahead
+from halo.env import env_flag, env_float, fs_probe_timeout, nccl_timeout, store_timeout, weight_sync_gather_ahead
 from halo.model_loading.dtype import resolved_float32_matmul_precision
 from halo.models.attention.sdpa_flex_sliding import flex_sliding_enabled
 from halo.models.attention.selection import FLASH_ATTENTION_DETERMINISTIC_ENV, flash_attention_deterministic
@@ -49,6 +49,10 @@ def rank_uniform_settings() -> dict[str, object]:
         "EP_DISABLE_GIN": os.environ.get("EP_DISABLE_GIN", "").strip() or None,
         FLASH_ATTENTION_DETERMINISTIC_ENV: flash_attention_deterministic(),
         "HALO_FLEX_SLIDING": flex_sliding_enabled(),
+        "HALO_GRADIENT_CHECKPOINTING_PLAN": env_flag("HALO_GRADIENT_CHECKPOINTING_PLAN"),
+        "HALO_GRADIENT_CHECKPOINTING_PLAN_BUDGET_FRACTION": env_float(
+            "HALO_GRADIENT_CHECKPOINTING_PLAN_BUDGET_FRACTION", None
+        ),
         "HALO_FP32_MATMUL_PRECISION": resolved_float32_matmul_precision(),
         "HALO_WEIGHT_SYNC_GATHER_AHEAD": weight_sync_gather_ahead(),
         "HALO_WEIGHT_SYNC_PARITY_PROBE": resolve_parity_probe_mode(),
@@ -75,6 +79,8 @@ def agree_rank_uniform_env() -> None:
         "first, DIST_FS_PROBE_TIMEOUT_SECONDS how long every rank looks for the filesystem probe's file, "
         "FLASH_ATTENTION_DETERMINISTIC which attention backend a head_dim-256 model loads (FA4 or its "
         "fallback), HALO_FLEX_SLIDING which one an SDPA run of a sliding-window model loads, "
+        "HALO_GRADIENT_CHECKPOINTING_PLAN whether a rank joins the checkpointing plan's collectives, "
+        "HALO_GRADIENT_CHECKPOINTING_PLAN_BUDGET_FRACTION the budget each rank resolves that plan under, "
         "HALO_FP32_MATMUL_PRECISION whether a rank's fp32 matmuls round through TF32, "
         "HALO_WEIGHT_SYNC_GATHER_AHEAD the order in which the RL weight sync issues its expert gathers, "
         "HALO_WEIGHT_SYNC_PARITY_PROBE whether a rank runs the first push's probe forward, and the rest are wire "
