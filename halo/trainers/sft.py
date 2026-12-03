@@ -166,6 +166,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             loss, outputs = Trainer.compute_loss(self, model, inputs, return_outputs=True)
         else:
             self._add_trl_forward_inputs(inputs, prediction_loss_only)
+            self._score_last_layer_labelled_rows(inputs)
             tree_plan = inputs.get(TREE_ATTENTION_KEY)
             with expert_load_token_weights(None if tree_plan is None else tree_plan["leaf_count"]):
                 loss, outputs = Trainer.compute_loss(
@@ -177,6 +178,23 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             self._loss_metrics["train" if training else "eval"], outputs, inputs, labels, cp_shard, training=training
         )
         return (loss, outputs) if return_outputs else loss
+
+    def _score_last_layer_labelled_rows(self, inputs) -> None:
+        """Hand the last EP layer the labels of a training forward that returns the loss alone (Liger's fused loss:
+        no logits, no hidden states), so it computes its experts at the scored positions only; any other forward
+        clears them. A layer of another process' model (PP, TP) never gets them."""
+        layers = self._ep_layers()
+        if not layers:
+            return
+        config = self.parallelism_config
+        loss_only = (
+            self.model.training
+            and inputs.get("skip_logits") is True
+            and not inputs.get("output_hidden_states")
+            and "shift_labels" not in inputs
+            and not (config.is_pp_mode or config.is_tp_mode or config.is_expert_tp_mode)
+        )
+        layers[-1].score_rows(inputs.get("labels") if loss_only else None)
 
     def _add_trl_forward_inputs(self, inputs, prediction_loss_only: bool | None) -> None:
         """The forward inputs ``SFTTrainer.compute_loss`` adds: router logits where TRL weighs the aux loss and, under
