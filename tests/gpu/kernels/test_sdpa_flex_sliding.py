@@ -172,6 +172,28 @@ def test_tuned_tiles_match_sdpa_at_gemma4_shapes():
         assert fro_rel_err(got, want) < 2e-2
 
 
+def test_head_dim_64_tiles_are_bitwise_the_default_tiles():
+    """The 64-query forward tile keeps the key tile, hence every sum's order: outputs and gradients are bitwise those
+    of Inductor's default tiles."""
+    seq, heads, kv_heads, dim = 1024, 64, 8, 64  # GptOss's sliding call
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    shape = {"device": "cuda", "dtype": torch.bfloat16, "generator": generator}
+    q, k, v = (torch.randn(1, h, seq, dim, **shape) for h in (heads, kv_heads, kv_heads))
+    block_masks = sdpa_flex_sliding.row_block_masks(_sliding_mask([seq])[None, None])
+    assert sdpa_flex_sliding._kernel_options(q.float()) is None
+    with patch.object(sdpa_flex_sliding, "_HEAD_DIM_64_CAPABILITY_MAJORS", (torch.cuda.get_device_capability()[0],)):
+        assert sdpa_flex_sliding._kernel_options(q) is sdpa_flex_sliding._HEAD_DIM_64_KERNEL_OPTIONS
+    results = []
+    for majors in ((torch.cuda.get_device_capability()[0],), ()):
+        leaves = [t.clone().requires_grad_() for t in (q, k, v)]
+        with patch.object(sdpa_flex_sliding, "_HEAD_DIM_64_CAPABILITY_MAJORS", majors):
+            out = sdpa_flex_sliding._block_sparse_attention(*leaves, block_masks, 0.125)
+        out.float().square().sum().backward()
+        results.append([out.detach(), *(leaf.grad for leaf in leaves)])
+    for name, tuned, default in zip(("output", "dq", "dk", "dv"), *results, strict=True):
+        assert torch.equal(tuned, default), f"{name} differs under the 64-query tile"
+
+
 def test_bf16_model_error_is_within_the_sdpa_noise_floor():
     """bf16 gradients of two correct implementations already differ, so against an fp32 SDPA reference the flex model's
     bf16 error must stay within twice SDPA's own, parameter by parameter."""
@@ -712,6 +734,9 @@ def run(ctx) -> dict:
         checks, "compiled_flex_kernel_matches_fp64_reference", test_compiled_flex_kernel_matches_fp64_reference
     )
     record_check(checks, "tuned_tiles_match_sdpa_at_gemma4_shapes", test_tuned_tiles_match_sdpa_at_gemma4_shapes)
+    record_check(
+        checks, "head_dim_64_tiles_are_bitwise_the_default_tiles", test_head_dim_64_tiles_are_bitwise_the_default_tiles
+    )
     record_check(
         checks, "bf16_model_error_is_within_the_sdpa_noise_floor", test_bf16_model_error_is_within_the_sdpa_noise_floor
     )

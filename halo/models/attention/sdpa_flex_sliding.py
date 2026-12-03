@@ -3,6 +3,7 @@ matmul attention or, on packed rows past its budget, mem-efficient attention per
 
 from __future__ import annotations
 
+import functools
 import logging
 
 import torch
@@ -49,6 +50,11 @@ _SM100_SLIDING_KERNEL_OPTIONS = {
     "num_stages": 2,
 }
 _TUNED_HEAD_DIM = 256
+# GptOss's head_dim-64 sliding layers. A 64-query forward tile against Inductor's 128 halves the forward kernel on
+# SM89 (RTX 4070 SUPER, 64 heads at 32k tokens: 4.8 to 2.2 ms). The key tile stays 64, so every sum keeps its order
+# and outputs and gradients are bitwise the default's. SM120 has Inductor's same 128x64 default.
+_HEAD_DIM_64_KERNEL_OPTIONS = {"fwd_BLOCK_M": 64, "fwd_BLOCK_N": 64}
+_HEAD_DIM_64_CAPABILITY_MAJORS = (8, 12)
 
 # FlexAttention's block-sparsity tile.
 _TILE = 128
@@ -182,6 +188,22 @@ def _padded_rows(tensor: torch.Tensor) -> list[torch.Tensor]:
     ]
 
 
+@functools.cache
+def _capability_major(device: torch.device) -> int:
+    return torch.cuda.get_device_capability(device)[0]
+
+
+def _kernel_options(query: torch.Tensor) -> dict | None:
+    """The FlexAttention tiles tuned for ``query``'s head width on its GPU; ``None`` leaves Inductor's defaults."""
+    if query.dtype not in (torch.bfloat16, torch.float16):
+        return None
+    if query.shape[-1] == _TUNED_HEAD_DIM and is_blackwell_gpu():
+        return _SM100_SLIDING_KERNEL_OPTIONS
+    if query.shape[-1] == 64 and query.is_cuda and _capability_major(query.device) in _HEAD_DIM_64_CAPABILITY_MAJORS:
+        return _HEAD_DIM_64_KERNEL_OPTIONS
+    return None
+
+
 def _block_sparse_attention(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -197,10 +219,7 @@ def _block_sparse_attention(
     if records_grad:
         # A frozen input joins as a detached leaf, so the graph never depends on which projections train.
         query, key, value = (t if t.requires_grad else t.detach().requires_grad_() for t in (query, key, value))
-    tuned = (
-        query.dtype in (torch.bfloat16, torch.float16) and query.shape[-1] == _TUNED_HEAD_DIM and is_blackwell_gpu()
-    )
-    kernel_options = _SM100_SLIDING_KERNEL_OPTIONS if tuned else None
+    kernel_options = _kernel_options(query)
     rows = zip(_padded_rows(query), _padded_rows(key), _padded_rows(value), block_masks, strict=True)
     with torch.set_grad_enabled(records_grad), torch.autocast(query.device.type, enabled=False):
         outs = [
