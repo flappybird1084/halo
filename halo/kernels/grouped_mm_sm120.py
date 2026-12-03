@@ -8,6 +8,8 @@ import torch
 import triton
 import triton.language as tl
 
+from halo.kernels import weight_grad_norms
+
 
 @triton.jit(do_not_specialize=["rows"])
 def _grouped_rows_kernel(
@@ -89,12 +91,16 @@ def _grouped_weight_grad_kernel(
     stride_ce,
     stride_ck,
     stride_cn,
+    sq_ptr,
+    stride_sqe,
+    NORM_SQ: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
     """``C[g] = A[rows of g]^T @ G[rows of g]``, ``[K, N]`` per group, zero for an empty group: one program per
-    (group, output tile), reducing over the group's rows."""
+    (group, output tile), reducing over the group's rows. ``NORM_SQ`` also stores the tile's sum of squares, taken
+    of the values as stored."""
     pid = tl.program_id(0)
     group = tl.program_id(1)
     tiles_n = tl.cdiv(N, BLOCK_N)
@@ -122,7 +128,12 @@ def _grouped_weight_grad_kernel(
         )
         acc = tl.dot(a, g, acc)
     c_ptrs = c_ptr + group.to(tl.int64) * stride_ce + offs_k[:, None] * stride_ck + offs_n[None, :] * stride_cn
-    tl.store(c_ptrs, acc.to(c_ptr.dtype.element_ty), mask=mask_k[:, None] & mask_n[None, :])
+    out = acc.to(c_ptr.dtype.element_ty)
+    tl.store(c_ptrs, out, mask=mask_k[:, None] & mask_n[None, :])
+    if NORM_SQ:
+        # Masked elements accumulated zeros.
+        stored = out.to(tl.float32)
+        tl.store(sq_ptr + group * stride_sqe + pid, tl.sum(tl.sum(stored * stored, axis=1), axis=0))
 
 
 @triton.jit
@@ -152,6 +163,9 @@ ROWS_CONFIG = (128, 128, 32, 4, 3)
 # For a K-contiguous B (the transposed weight of the input gradient), a deeper K tile: 1.5x at 1k tokens, even past 4k.
 ROWS_K_CONTIGUOUS_CONFIG = (128, 128, 64, 4, 2)
 WEIGHT_GRAD_CONFIG = (32, 128, 128, 4, 3)
+# Rows up to which the weight-gradient launch also sums its norm. Its reduce slows a compute-bound launch by 3-7%
+# (an RTX 4070 SUPER, from 32k rows), which past this many rows outweighs the clip's read of the bank.
+NORM_SQ_MAX_ROWS = 65536
 
 
 def grouped_rows_mm(
@@ -193,12 +207,17 @@ def grouped_rows_mm(
     return out
 
 
-def grouped_weight_grad(a: torch.Tensor, grad: torch.Tensor, offs: torch.Tensor, config=None) -> torch.Tensor:
-    """``[R, K]^T @ [R, N]`` per group -> ``[G, K, N]``."""
+def grouped_weight_grad(
+    a: torch.Tensor, grad: torch.Tensor, offs: torch.Tensor, config=None, weight: torch.Tensor | None = None
+) -> torch.Tensor:
+    """``[R, K]^T @ [R, N]`` per group -> ``[G, K, N]``, the gradient of ``weight`` when one is named: its norm is then
+    recorded for the clip while :mod:`~halo.kernels.weight_grad_norms` is armed."""
     block_m, block_n, block_k, warps, stages = config or WEIGHT_GRAD_CONFIG
     k, n, groups = a.shape[1], grad.shape[1], offs.shape[0]
     out = torch.empty((groups, k, n), device=a.device, dtype=a.dtype)
     grid = (triton.cdiv(k, block_k) * triton.cdiv(n, block_n), groups)
+    record = weight is not None and a.shape[0] <= NORM_SQ_MAX_ROWS and weight_grad_norms.armed()
+    tile_norm_sq = torch.empty(grid[::-1], device=a.device, dtype=torch.float32) if record else out
     _grouped_weight_grad_kernel[grid](
         a,
         grad,
@@ -213,12 +232,17 @@ def grouped_weight_grad(a: torch.Tensor, grad: torch.Tensor, offs: torch.Tensor,
         out.stride(0),
         out.stride(1),
         out.stride(2),
+        tile_norm_sq,
+        tile_norm_sq.stride(0),
+        NORM_SQ=record,
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         BLOCK_K=block_k,
         num_warps=warps,
         num_stages=stages,
     )
+    if record:
+        weight_grad_norms.record(weight, out, tile_norm_sq)
     return out
 
 
