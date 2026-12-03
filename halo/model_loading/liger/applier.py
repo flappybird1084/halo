@@ -13,7 +13,7 @@ from types import ModuleType
 
 from liger_kernel.transformers.auto_model import MODEL_TYPE_TO_APPLY_LIGER_FN
 
-from halo.model_loading.liger.cross_entropy import patch_loss_utils_cross_entropy
+from halo.model_loading.liger.cross_entropy import install_flce_chunk_budget, patch_loss_utils_cross_entropy
 from halo.model_loading.liger.family_specs import LigerFamilySpec
 from halo.model_loading.liger.fused_modules import GLU_FLAGS, apply_fused_modules, apply_fused_modules_to_model
 from halo.model_loading.liger.upstream_outputs import ensure_folded_output_classes
@@ -117,6 +117,8 @@ class LigerApplier:
             self.upstream(model=model, **upstream_flags)
             on = sorted(name for name, enabled in upstream_flags.items() if enabled)
             patched.append(f"{self.upstream.__name__}({', '.join(on)})")
+            if upstream_flags.get("fused_linear_cross_entropy") and spec.upstream_flce_module:
+                install_flce_chunk_budget(spec.upstream_flce_module)
 
         if spec.modeling_module:
             patched += apply_fused_modules(importlib.import_module(spec.modeling_module), spec, flags)

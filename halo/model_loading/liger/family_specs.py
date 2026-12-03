@@ -60,6 +60,10 @@ class LigerFamilySpec:
     # Upstream flags a delegating spec passes as False because it fills that role itself, where upstream's
     # variant is not the family's function or does not survive the EP layer.
     upstream_off: tuple[str, ...] = ()
+    # The upstream modeling module whose fused-loss forward calls ``LigerForCausalLMLoss``; with FLCE on, its chunk
+    # count follows :data:`~halo.model_loading.liger.cross_entropy.FLCE_CHUNK_LOGITS_BYTES` instead of upstream's
+    # fixed ratio. Empty leaves upstream's chunking.
+    upstream_flce_module: str = ""
 
     def __post_init__(self) -> None:
         if not (self.modeling_module or self.remote_classes):
@@ -244,7 +248,8 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         delegates_to_upstream=True,
         upstream_off=("rms_norm",),
     ),
-    # GptOss: upstream owns the rotary (half-width cos/sin, algebraically `rotate_half`) and the head, but applies the
+    # GptOss: upstream owns the rotary (half-width cos/sin, algebraically `rotate_half`) and the head. FLCE by default,
+    # as the `[B*S, 201088]` logits plane and its fp32 copy bind memory and cost two full casts a step. Upstream applies the
     # llama-cast `LigerRMSNorm` to a norm multiplying its weight in fp32 before the cast back, Gemma's mode, so the
     # norm is taken over on torch's fused kernel. Upstream's `swiglu` is a no-op and the EP layer runs the clamped GLU
     # through its own fused kernel.
@@ -256,6 +261,8 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         rms_norm_kernel="native",
         delegates_to_upstream=True,
         upstream_off=("rms_norm",),
+        flce_default=True,
+        upstream_flce_module="liger_kernel.transformers.model.gpt_oss",
     ),
     # Gemma 4: the norms (fp32 normalize and weight multiply, some weightless) take torch's fused kernel.
     # Upstream owns the rotary (off) and the head. `geglu` is taken over for `Gemma4TextMLP`, the dense

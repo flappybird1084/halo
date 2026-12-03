@@ -4,6 +4,8 @@ toolkit causal-LM spec installs, and the fused head loss a caller scoring hidden
 from __future__ import annotations
 
 import functools
+import importlib
+import math
 from collections.abc import Callable
 
 import torch
@@ -20,6 +22,11 @@ from halo.models.head_transform import HeadTransform, resolve_head_transform, re
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy_cache_names
+
+# Transient logits per fused-loss chunk. Liger sizes chunks from a fixed vocab / hidden ratio, which at a 201k vocabulary
+# splits even a 1k-token row into eight chunks, each rewriting the whole lm_head gradient; a byte budget keeps rows
+# up to ~8k tokens to one chunk and bounds the logits of longer ones.
+FLCE_CHUNK_LOGITS_BYTES = 4 * 2**30
 
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
@@ -90,6 +97,56 @@ _LOSS_UTILS_NN = _AttributeOverride(
 def patch_loss_utils_cross_entropy() -> None:
     """Route ``transformers.loss.loss_utils``' cross-entropy through Liger. Idempotent."""
     loss_utils.nn = _LOSS_UTILS_NN
+
+
+def flce_chunk_mem_const(tokens: int, vocab: int, hidden: int, itemsize: int) -> int:
+    """Liger's ``chunk_mem_const`` for logits chunks within :data:`FLCE_CHUNK_LOGITS_BYTES`: it splits a row into
+    about ``vocab / (chunk_mem_const * hidden)`` chunks."""
+    chunks = max(1, math.ceil(tokens * vocab * itemsize / FLCE_CHUNK_LOGITS_BYTES))
+    return max(1, math.ceil(vocab / (hidden * chunks)))
+
+
+def _scored_rows_only(kwargs: dict) -> dict:
+    """``kwargs`` with the hidden states and shifted labels of the positions that carry a label: an ignored position
+    (a prompt token under completion-only training, padding) adds nothing to the loss and gets a zero gradient, so the
+    fused head need not project it onto the vocabulary. The kept rows' loss sum and count, hence the loss and its
+    gradient, are unchanged. One device-to-host read per call sizes the rows."""
+    ignore_index = kwargs.get("ignore_index", LABEL_IGNORE_INDEX)
+    shift_labels = kwargs.get("shift_labels")
+    if shift_labels is None and kwargs.get("labels") is not None:
+        shift_labels = F.pad(kwargs["labels"], (0, 1), value=ignore_index)[..., 1:]
+    if shift_labels is None or kwargs.get("return_predicted_tokens"):  # predictions stay per position
+        return kwargs
+    hidden_states = kwargs["hidden_states"]
+    flat_labels = shift_labels.reshape(-1).to(hidden_states.device)
+    keep = (flat_labels != ignore_index).nonzero().squeeze(1)
+    if keep.numel() in (0, flat_labels.numel()):
+        return kwargs
+    rows = hidden_states.reshape(-1, hidden_states.shape[-1]).index_select(0, keep)
+    return {**kwargs, "hidden_states": rows, "shift_labels": flat_labels.index_select(0, keep), "labels": None}
+
+
+def install_flce_chunk_budget(module_name: str) -> None:
+    """Size the chunks of ``module_name``'s fused-loss forward by :func:`flce_chunk_mem_const`, per call, over the
+    positions that carry a label (:func:`_scored_rows_only`). Idempotent; the forward resolves
+    ``LigerForCausalLMLoss`` from its module at each call."""
+    module = importlib.import_module(module_name)
+    upstream = module.LigerForCausalLMLoss
+    if getattr(upstream, "_halo_chunk_budget", False):
+        return
+
+    @functools.wraps(upstream)
+    def budgeted(*args, **kwargs):
+        kwargs = _scored_rows_only(kwargs)
+        hidden_states, weight = kwargs["hidden_states"], kwargs["lm_head_weight"]
+        tokens = hidden_states.numel() // hidden_states.shape[-1]
+        kwargs["chunk_mem_const"] = flce_chunk_mem_const(
+            tokens, weight.shape[0], weight.shape[1], hidden_states.element_size()
+        )
+        return upstream(*args, **kwargs)
+
+    budgeted._halo_chunk_budget = True
+    module.LigerForCausalLMLoss = budgeted
 
 
 def _resolve_fused_scoring(model: nn.Module, skip_logits: bool | None, has_labels: bool) -> tuple[bool, HeadTransform]:
