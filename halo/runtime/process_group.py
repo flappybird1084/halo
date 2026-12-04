@@ -60,12 +60,13 @@ def _apply_default_pg_timeout(timeout: datetime.timedelta) -> None:
 
 
 def _ensure_consumer_blackwell_nccl_p2p() -> None:
-    """On SM12x (RTX PRO 6000) let NCCL use PCIe P2P wherever the driver allows it. Its topology probe can rate the
-    peers too far apart for P2P and route every ring hop through host memory, halving all-gather and reduce-scatter
-    bandwidth. A launcher-set ``NCCL_P2P_LEVEL`` or ``NCCL_P2P_READ_ENABLE`` wins."""
+    """On SM12x (RTX PRO 6000, no NVLink) let NCCL use PCIe P2P wherever the driver allows it. The image's
+    ``NCCL_P2P_LEVEL=NVL`` then forbids P2P outright and every ring hop goes through host memory, halving all-gather
+    and reduce-scatter bandwidth. Any other launcher-set level, and a set ``NCCL_P2P_READ_ENABLE``, win."""
     if not is_consumer_blackwell_gpu():
         return
-    os.environ.setdefault("NCCL_P2P_LEVEL", "SYS")
+    if os.environ.get("NCCL_P2P_LEVEL", "NVL") == "NVL":
+        os.environ["NCCL_P2P_LEVEL"] = "SYS"
     os.environ.setdefault("NCCL_P2P_READ_ENABLE", "1")
 
 

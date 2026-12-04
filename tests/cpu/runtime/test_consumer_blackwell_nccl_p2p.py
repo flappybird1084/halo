@@ -1,6 +1,6 @@
 #!/usr/bin/env python
-"""SM12x boxes get NCCL's PCIe P2P defaults before the process group comes up; other GPUs and launcher values are left
-alone."""
+"""SM12x boxes get NCCL's PCIe P2P settings before the process group comes up; other GPUs and launcher-set levels
+other than NVL are left alone."""
 
 import os
 
@@ -24,7 +24,16 @@ def test_consumer_blackwell_turns_on_p2p_at_system_distance(clean_env):
     assert os.environ["NCCL_P2P_READ_ENABLE"] == "1"
 
 
-def test_a_launcher_value_wins(clean_env):
+def test_the_images_nvlink_only_level_is_lifted(clean_env):
+    """NVL forbids P2P on a GPU with no NVLink, so the image default would keep every hop in host memory."""
+    clean_env.setattr(process_group, "is_consumer_blackwell_gpu", lambda: True)
+    clean_env.setenv("NCCL_P2P_LEVEL", "NVL")
+    _ensure_consumer_blackwell_nccl_p2p()
+
+    assert os.environ["NCCL_P2P_LEVEL"] == "SYS"
+
+
+def test_another_launcher_level_wins(clean_env):
     clean_env.setattr(process_group, "is_consumer_blackwell_gpu", lambda: True)
     clean_env.setenv("NCCL_P2P_LEVEL", "PIX")
     _ensure_consumer_blackwell_nccl_p2p()
