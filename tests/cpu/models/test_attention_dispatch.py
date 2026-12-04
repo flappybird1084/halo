@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from transformers import Glm4MoeLiteConfig, PretrainedConfig, Qwen3_5MoeTextConfig, Qwen3Config
+from transformers import Glm4MoeLiteConfig, GptOssConfig, PretrainedConfig, Qwen3_5MoeTextConfig, Qwen3Config
 from transformers import modeling_flash_attention_utils as flash_utils
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 from transformers.models.glm4_moe_lite.modeling_glm4_moe_lite import Glm4MoeLiteAttention
@@ -644,6 +644,37 @@ def test_a_composite_whose_every_sub_model_takes_flash_keeps_it():
             config, None, torch.bfloat16, sinks_policy=SinksPolicy.NEUTRALIZED
         )
     assert resolved == "flash_attention_4"
+
+
+@pytest.mark.parametrize(
+    ("consumer_blackwell", "reset_sinks", "pinned", "expected"),
+    [
+        (True, True, None, "sdpa"),
+        (True, True, "flash_attention_2", "flash_attention_2"),
+        (False, True, None, "flash_attention_2"),
+    ],
+)
+def test_gpt_oss_with_reset_sinks_takes_sdpa_on_consumer_blackwell(consumer_blackwell, reset_sinks, pinned, expected):
+    """An auto-detected backend on SM12x moves a neutralized-sinks gpt-oss to SDPA; a pinned one is kept."""
+    config = GptOssConfig(
+        num_hidden_layers=2,
+        hidden_size=64,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        intermediate_size=128,
+        num_local_experts=2,
+        num_experts_per_tok=1,
+        vocab_size=128,
+    )
+    with (
+        patch.object(attention_mod, "is_consumer_blackwell_gpu", lambda: consumer_blackwell),
+        patch.object(attention_mod, "_detect_attention_impl", lambda: "flash_attention_2"),
+    ):
+        resolved = attention_mod.resolve_attn_implementation(
+            config, pinned, torch.bfloat16, sinks_policy=SinksPolicy.from_flags(reset_sinks=reset_sinks)
+        )
+    assert resolved == expected
 
 
 if __name__ == "__main__":

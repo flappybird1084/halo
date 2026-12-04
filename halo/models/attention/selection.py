@@ -417,6 +417,9 @@ def resolve_attn_implementation(
     deterministic FA4 on multi-document rows depend on the rows, so the scripts' requests apply them."""
     pinned = attn_implementation
     attn_implementation = attn_implementation or _detect_attention_impl()
+    if not pinned and is_consumer_blackwell_gpu() and uses_gpt_oss_sinks(model_config) and not sinks_policy.live:
+        # SM12x has no FA4, and FA2 runs the sliding layers far slower than the compiled flex path SDPA routes them to.
+        attn_implementation = "sdpa"
 
     if dtype == torch.float32 and is_flash_attn_implementation(attn_implementation):
         # flex carries the sinks SDPA drops and the softcap it refuses.
