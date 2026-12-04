@@ -17,8 +17,8 @@ from halo.distributed.expert_parallel.deepep.settings import (
     EP_CAPACITY_DEDUP,
 )
 from halo.distributed.grad_reduce import GRAD_BUCKET_MB
-from halo.kernels.lowp.fp8_allgather import FP8_WEIGHT_ALLGATHER_ENV, fp8_weight_all_gather_enabled
 from halo.env import fs_probe_timeout, nccl_timeout, store_timeout, weight_sync_gather_ahead
+from halo.kernels.lowp.fp8_allgather import FP8_WEIGHT_ALLGATHER_ENV, fp8_weight_all_gather_enabled
 from halo.model_loading.dtype import resolved_float32_matmul_precision
 from halo.models.attention.sdpa_flex_sliding import flex_sliding_enabled
 from halo.models.attention.selection import FLASH_ATTENTION_DETERMINISTIC_ENV, flash_attention_deterministic

@@ -15,6 +15,7 @@ import triton.language as tl
 from torch.distributed.fsdp._fully_shard._fsdp_api import AllGather
 
 from halo.env import env_flag
+from halo.hardware import is_consumer_blackwell_gpu
 
 FP8_WEIGHT_ALLGATHER_ENV = "HALO_FP8_WEIGHT_ALLGATHER"
 MX_BLOCK = 32
@@ -26,7 +27,8 @@ ROWS = 64  # MX blocks per program
 
 
 def fp8_weight_all_gather_enabled() -> bool:
-    return env_flag(FP8_WEIGHT_ALLGATHER_ENV, False)
+    """On by default on SM12x (RTX PRO 6000), whose GPUs share only PCIe; elsewhere NVLink makes the bf16 gather cheap."""
+    return env_flag(FP8_WEIGHT_ALLGATHER_ENV, is_consumer_blackwell_gpu())
 
 
 @triton.jit
