@@ -267,12 +267,7 @@ class _FusedGLU(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
-        gate, up = ctx.saved_tensors
-        dgate, dup = (
-            torch.empty_like(gate, memory_format=torch.contiguous_format),
-            torch.empty_like(up, memory_format=torch.contiguous_format),
-        )
-        _glu_backward(gate, up, grad_out, dgate, dup, ctx.combine)
+        dgate, dup = ctx.combine.backward_rows(*ctx.saved_tensors, grad_out)
         return dgate.view(ctx.shape), dup.view(ctx.shape), None
 
 
@@ -343,6 +338,21 @@ class GluCombine:
         if gate.is_cuda and fused_glu_enabled():
             return _FusedGLU.apply(gate, up, self)
         return self._eager(gate, up)
+
+    def forward_rows(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+        """The combine of ``[R, M]`` CUDA halves by the kernel, outside autograd."""
+        return _glu_forward(gate, up, self)
+
+    def backward_rows(
+        self, gate: torch.Tensor, up: torch.Tensor, grad_out: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The gradients of :meth:`forward_rows` at ``gate`` and ``up``."""
+        dgate, dup = (
+            torch.empty_like(gate, memory_format=torch.contiguous_format),
+            torch.empty_like(up, memory_format=torch.contiguous_format),
+        )
+        _glu_backward(gate, up, grad_out, dgate, dup, self)
+        return dgate, dup
 
     def packed(self, gate_up: torch.Tensor) -> torch.Tensor:
         if gate_up.is_cuda and fused_glu_enabled():

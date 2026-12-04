@@ -19,6 +19,7 @@ from halo.checkpoint.atomic import staged_file
 from halo.checkpoint.format import RUN_PLAN_FILE
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.hardware import detect_gpu_model
+from halo.kernels import expert_ffn_sm120
 from halo.models.gradient_checkpointing import in_backward_pass
 from halo.models.gradient_checkpointing_plan import (
     CHECKPOINTING_OFF,
@@ -105,6 +106,9 @@ class StepMemoryProbe:
             layer._gradient_checkpointing_func = self._measuring(index, checkpoint)
         self._early_stop = torch.utils.checkpoint.set_checkpoint_early_stop(False)
         self._early_stop.__enter__()
+        # Measured on the full saved set, whose layers offer what the lean one would free.
+        expert_ffn_sm120.plan_lean_backward(False)
+        expert_ffn_sm120.take_plain_layer_saving()
         reader.reset_peak()
 
     def _enter(self, phase: int) -> None:
@@ -370,6 +374,15 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
                         "tokens on some rank, so a later micro-batch can be larger: the run stays fully checkpointed."
                     )
         every_n, predicted = resolve_policy(world, self.context.num_layers, budget, floor_index)
+        saving = rank_min([expert_ffn_sm120.take_plain_layer_saving()])[0]
+        lean_world = replace(world, layer_recompute_bytes=world.layer_recompute_bytes - saving)
+        lean_every_n, lean_predicted = resolve_policy(lean_world, self.context.num_layers, budget, floor_index)
+        policies = candidate_policies(self.context.num_layers)
+        # A lean layer pays a gather and a combine in its backward: taken only where it frees a layer from recompute.
+        lean_backward = policies.index(lean_every_n) < policies.index(every_n)
+        if lean_backward:
+            world, every_n, predicted = lean_world, lean_every_n, lean_predicted
+        expert_ffn_sm120.plan_lean_backward(lean_backward)
         self.plan = GradientCheckpointingPlan(every_n_layers=every_n, fingerprint=self.context.fingerprint)
         agree_plan(self.plan)
         checkpointed = apply_checkpointing_policy(model, every_n)
@@ -387,7 +400,8 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
                 f"predicted peak {predicted / gib:.2f} GiB allocated against a {budget / gib:.2f} GiB budget (fully "
                 f"checkpointed: peak {world.peak / gib:.2f} GiB, of it {world.head_phase_peak / gib:.2f} GiB before "
                 f"the first recompute and {max(world.layer_peaks) / gib:.2f} GiB in the layers' backward, reserved "
-                f"{world.reserved_peak / gib:.2f} GiB; a layer not checkpointed holds "
+                f"{world.reserved_peak / gib:.2f} GiB; a layer not checkpointed"
+                f"{', on the lean MoE backward state,' if lean_backward else ''} holds "
                 f"{(world.layer_recompute_bytes - world.layer_input_bytes) / gib:.3f} GiB, and none checkpointed "
                 f"would peak {predict_peak(world, self.context.num_layers, CHECKPOINTING_OFF) / gib:.2f} GiB)."
             )
