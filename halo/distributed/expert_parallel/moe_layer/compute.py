@@ -305,8 +305,10 @@ class EPExpertComputeMixin:
         self, experts: torch.Tensor, counts: tuple[int, ...] | None
     ) -> tuple[torch.Tensor, tuple[int, ...] | None]:
         """``experts`` and the sort's ``counts`` over the positions :meth:`score_rows` kept, unchanged without them."""
-        scored = self._scored_rows if self.training and self.expert_tp_size == 1 else None
-        if scored is None or counts is not None or scored[0].shape[0] != experts.shape[0]:
+        scored = self._scored_rows
+        if scored is None or counts is not None or not self.training or self.expert_tp_size != 1:
+            return experts, counts
+        if scored[0].shape[0] != experts.shape[0]:
             return experts, counts
         # An unscored position's slots leave the sort as non-local ones do, and only the counts' total sizes it.
         experts = experts.masked_fill(~scored[0].unsqueeze(1), -1)
