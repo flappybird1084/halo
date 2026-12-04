@@ -20,6 +20,8 @@ class EPGptOssMoELayer(EPMoELayerBase):
     FAMILY = GPT_OSS
 
     SUPPORTS_BIAS_BALANCING = True
+    # A GptOss decoder layer adds the MLP output to the residual, and only the final norm and the head follow.
+    SCORED_ROWS_ONLY_AS_LAST_LAYER = True
 
     _ROUTER_ATTR = "router"
 

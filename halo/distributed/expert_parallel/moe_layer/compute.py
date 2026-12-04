@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from typing import ClassVar
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from transformers.activations import ACT2FN
 
 from halo.distributed.expert_parallel.config import EPConfig
+from halo.env import env_flag
 from halo.kernels.expert_gemm import expert_gemm
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, resolve_fused_glu_mul
 from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
+from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.lowp.deepgemm import warm_fp8_wgrad
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank
 from halo.kernels.lowp.spec import LowpSpec
@@ -51,6 +55,29 @@ class EPExpertComputeMixin:
 
     # Fused GLU-combine kernel, derived from the resolved activation by ``_resolve_activation``; None = eager.
     _fused_glu_mul: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None
+
+    # Whether, as the last decoder layer, this layer's output at a position reaches the loss through that position's
+    # head row alone, so a position the loss ignores needs no expert compute.
+    SCORED_ROWS_ONLY_AS_LAST_LAYER: ClassVar[bool] = False
+    # ``(mask [T], count)`` of the positions the loss scores, set by :meth:`score_rows`.
+    _scored_rows: tuple[torch.Tensor, int] | None = None
+
+    def score_rows(self, labels: torch.Tensor | None) -> None:
+        """For the last decoder layer of a training forward that returns only the loss: until the next call, the
+        grouped expert FFN at ``ep_size`` 1 runs over the positions whose next token ``labels`` scores and returns
+        zeros for the rest, whose output nothing reads and whose gradient is zero. ``None`` restores every position.
+        One device-to-host read counts them (``HALO_LAST_LAYER_SCORED_ROWS=0`` turns it off)."""
+        self._scored_rows = None
+        if (
+            labels is None
+            or not self.SCORED_ROWS_ONLY_AS_LAST_LAYER
+            or not env_flag("HALO_LAST_LAYER_SCORED_ROWS", True)
+        ):
+            return
+        scored = F.pad(labels, (0, 1), value=LABEL_IGNORE_INDEX)[..., 1:].reshape(-1) != LABEL_IGNORE_INDEX
+        count = int(scored.sum())
+        if 0 < count < scored.numel():
+            self._scored_rows = (scored.to(self.down_proj.device), count)
 
     def set_lowp_compute(self, lowp: LowpSpec, *, weight_cacheable: bool) -> bool:
         """Set this layer's expert-compute precision from ``lowp``; return whether it applies, False on the
@@ -286,6 +313,11 @@ class EPExpertComputeMixin:
         assignments; DeepEP's -1 padding is dropped (it would misalign the groups). At ``ep_size > 1`` the host-side
         counts size the sort, so it reads nothing back from the device."""
         counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
+        scored = self._scored_rows if self.training and self.expert_tp_size == 1 else None
+        if scored is not None and counts is None and scored[0].shape[0] == experts.shape[0]:
+            # An unscored position's slots leave the sort as non-local ones do, and only the counts' total sizes it.
+            experts = experts.masked_fill(~scored[0].unsqueeze(1), -1)
+            counts = (scored[1] * experts.shape[1], *(0,) * (self.experts_per_rank - 1))
         sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = sort_routing_by_expert(
             experts, weights, self.experts_per_rank, counts
         )
