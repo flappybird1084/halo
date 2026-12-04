@@ -175,8 +175,10 @@ class EPGptOssMoELayer(EPMoELayerBase):
             expert_ffn_sm120.offer_plain_layer_saving(saved_rows * tokens.shape[1] * tokens.element_size())
         if not serves or not expert_ffn_sm120.lean_backward_enabled():
             return super()._compute_experts_grouped(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
+        # As the base path sorts them: the last layer's unscored positions take no expert here either.
+        experts, counts = self._scored_routing(experts, None)
         sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = sort_routing_by_expert(
-            experts, weights, self.experts_per_rank, None
+            experts, weights, self.experts_per_rank, counts
         )
         # A scope wraps one decoder layer, which only adds this output to its residual: the recompute reads no value.
         scope = active_recompute_scope()

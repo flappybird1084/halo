@@ -56,13 +56,18 @@ def _lean(tokens, banks, sorted_weights, sorted_token_idx, sorted_expert_ids, in
     )
 
 
-def _run(ffn, weights_need_grad: bool = True, zeroed_weights: int = 0):
+def _run(ffn, weights_need_grad: bool = True, zeroed_weights: int = 0, dropped_tokens: int = 0):
     """Output, gradients (the routing weights' last, per sorted slot) and the bytes the graph holds between forward
-    and backward. The first ``zeroed_weights`` sorted slots carry a weight of exactly zero."""
+    and backward. The first ``zeroed_weights`` sorted slots carry a weight of exactly zero, and the first
+    ``dropped_tokens`` tokens leave the sort, as the positions the last layer's loss does not score do."""
     tokens, weights, banks, experts, cotangent = _operands()
+    counts = None
+    if dropped_tokens:
+        experts[:dropped_tokens] = -1
+        counts = ((TOKENS - dropped_tokens) * TOP_K, *(0,) * (EXPERTS - 1))
     before = torch.cuda.memory_allocated()
     sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = sort_routing_by_expert(
-        experts, weights, EXPERTS, None
+        experts, weights, EXPERTS, counts
     )
     sorted_weights = sorted_weights.to(torch.bfloat16)
     sorted_weights = torch.cat([sorted_weights[:zeroed_weights] * 0, sorted_weights[zeroed_weights:]])
@@ -83,6 +88,18 @@ def test_output_and_every_gradient_match_bit_for_bit():
         assert all(grad.abs().sum() > 0 for grad in want_grads)
         mismatched = [i for i, (a, b) in enumerate(zip(got_grads, want_grads, strict=True)) if not torch.equal(a, b)]
         assert not mismatched, f"gradients {mismatched} differ (weights_need_grad={weights_need_grad})"
+
+
+def test_dropped_tokens_get_zeros_and_every_gradient_still_matches_bit_for_bit():
+    dropped = 700
+    want, want_grads, _ = _run(_reference, dropped_tokens=dropped)
+    got, got_grads, _ = _run(_lean, dropped_tokens=dropped)
+    assert torch.equal(got, want) and torch.count_nonzero(got[dropped:]) > 0
+    assert torch.count_nonzero(got[:dropped]) == 0 and torch.count_nonzero(got_grads[0][:dropped]) == 0
+    assert all(torch.equal(a, b) for a, b in zip(got_grads, want_grads, strict=True))
+    # Without the expert output only the routing-weight gradient, the last, may move.
+    _, got_grads, _ = _run(functools.partial(_lean, keep_expert_out=False), dropped_tokens=dropped)
+    assert all(torch.equal(a, b) for a, b in zip(got_grads[:-1], want_grads[:-1], strict=True))
 
 
 def test_the_graph_holds_two_row_tensors_fewer():
@@ -124,6 +141,11 @@ def run(ctx) -> dict:
             checks,
             "output_and_every_gradient_match_bit_for_bit",
             test_output_and_every_gradient_match_bit_for_bit,
+        )
+        record_check(
+            checks,
+            "dropped_tokens_get_zeros_and_every_gradient_still_matches_bit_for_bit",
+            test_dropped_tokens_get_zeros_and_every_gradient_still_matches_bit_for_bit,
         )
         record_check(checks, "the_graph_holds_two_row_tensors_fewer", test_the_graph_holds_two_row_tensors_fewer)
         record_check(

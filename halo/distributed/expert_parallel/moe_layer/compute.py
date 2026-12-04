@@ -301,6 +301,17 @@ class EPExpertComputeMixin:
             )
         return recv_counts
 
+    def _scored_routing(
+        self, experts: torch.Tensor, counts: tuple[int, ...] | None
+    ) -> tuple[torch.Tensor, tuple[int, ...] | None]:
+        """``experts`` and the sort's ``counts`` over the positions :meth:`score_rows` kept, unchanged without them."""
+        scored = self._scored_rows if self.training and self.expert_tp_size == 1 else None
+        if scored is None or counts is not None or scored[0].shape[0] != experts.shape[0]:
+            return experts, counts
+        # An unscored position's slots leave the sort as non-local ones do, and only the counts' total sizes it.
+        experts = experts.masked_fill(~scored[0].unsqueeze(1), -1)
+        return experts, (scored[1] * experts.shape[1], *(0,) * (self.experts_per_rank - 1))
+
     def _sort_tokens_for_grouped_mm(
         self,
         tokens: torch.Tensor,
@@ -313,11 +324,7 @@ class EPExpertComputeMixin:
         assignments; DeepEP's -1 padding is dropped (it would misalign the groups). At ``ep_size > 1`` the host-side
         counts size the sort, so it reads nothing back from the device."""
         counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
-        scored = self._scored_rows if self.training and self.expert_tp_size == 1 else None
-        if scored is not None and counts is None and scored[0].shape[0] == experts.shape[0]:
-            # An unscored position's slots leave the sort as non-local ones do, and only the counts' total sizes it.
-            experts = experts.masked_fill(~scored[0].unsqueeze(1), -1)
-            counts = (scored[1] * experts.shape[1], *(0,) * (self.experts_per_rank - 1))
+        experts, counts = self._scored_routing(experts, counts)
         sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = sort_routing_by_expert(
             experts, weights, self.experts_per_rank, counts
         )
