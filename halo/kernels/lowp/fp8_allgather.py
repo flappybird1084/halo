@@ -41,7 +41,9 @@ def _quantize_kernel(src, codes, scales, n, ROWS: tl.constexpr):
     x = tl.load(src + offs, mask=mask, other=0.0).to(tl.float32)
     nan_row = tl.sum((x != x).to(tl.int32), axis=1) > 0
     amax = tl.max(tl.abs(tl.where(x != x, 0.0, x)), axis=1)
-    scale_exp = tl.minimum(tl.maximum(tl.ceil(tl.log2(tl.maximum(amax, 1.1754943508222875e-38) / 448.0)), -127.0), 127.0)
+    scale_exp = tl.minimum(
+        tl.maximum(tl.ceil(tl.log2(tl.maximum(amax, 1.1754943508222875e-38) / 448.0)), -127.0), 127.0
+    )
     inf_row = scale_exp == 127.0
     factor = tl.where(inf_row, 0.5, 1.0) * tl.exp2(tl.where(inf_row, 1.0, 0.0) - scale_exp)
     q = tl.minimum(tl.maximum(x * factor[:, None], -448.0), 448.0)
@@ -102,5 +104,5 @@ class MXFP8WeightAllGather(AllGather):
         out = output_tensor.view(world, n)
         for rank in range(world):
             base = rank * seg
-            dequantize(recv[base: base + n], recv[base + scales_off: base + seg], out[rank])
+            dequantize(recv[base : base + n], recv[base + scales_off : base + seg], out[rank])
         return None
