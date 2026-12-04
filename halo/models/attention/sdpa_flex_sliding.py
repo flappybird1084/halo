@@ -3,6 +3,7 @@ matmul attention or, on packed rows past its budget, mem-efficient attention per
 
 from __future__ import annotations
 
+import functools
 import logging
 
 import torch
@@ -49,6 +50,11 @@ _SM100_SLIDING_KERNEL_OPTIONS = {
     "num_stages": 2,
 }
 _TUNED_HEAD_DIM = 256
+# GptOss's head_dim-64 sliding layers. A 64-query forward tile against Inductor's 128 halves the forward kernel on
+# SM89 (RTX 4070 SUPER, 64 heads at 32k tokens: 4.8 to 2.2 ms). The key tile stays 64, so every sum keeps its order
+# and outputs and gradients are bitwise the default's. SM120 has Inductor's same 128x64 default.
+_HEAD_DIM_64_KERNEL_OPTIONS = {"fwd_BLOCK_M": 64, "fwd_BLOCK_N": 64}
+_HEAD_DIM_64_CAPABILITY_MAJORS = (8, 12)
 
 # FlexAttention's block-sparsity tile.
 _TILE = 128
@@ -127,18 +133,23 @@ def interval_block_mask(first: torch.Tensor, last: torch.Tensor, kv_len: int) ->
 
 
 def row_block_masks(attention_mask: torch.Tensor) -> list[BlockMask] | None:
-    """``None`` when a row allows some query a non-contiguous set of keys, left to SDPA. Built once per mask."""
+    """One per row; rows holding the same mask (an unpadded batch; one host read tells) share one object. ``None``
+    when a row allows some query a non-contiguous set of keys, left to SDPA. Built once per mask."""
     masks = getattr(attention_mask, _BLOCK_MASKS_ATTR, None)
     if masks is not None:
         return masks or None
     kv_len = attention_mask.shape[-1]
     masks = []
-    for row in attention_mask.to(torch.bool):
+    rows = attention_mask.to(torch.bool)
+    shared = rows.shape[0] > 1 and bool((rows[1:] == rows[:1]).all())
+    for row in rows[:1] if shared else rows:
         intervals = key_intervals(row[0])
         if intervals is None:
             masks = []
             break
         masks.append(interval_block_mask(*intervals, kv_len))
+    if shared:
+        masks *= rows.shape[0]
     setattr(attention_mask, _BLOCK_MASKS_ATTR, masks)
     return masks or None
 
@@ -177,6 +188,22 @@ def _padded_rows(tensor: torch.Tensor) -> list[torch.Tensor]:
     ]
 
 
+@functools.cache
+def _capability_major(device: torch.device) -> int:
+    return torch.cuda.get_device_capability(device)[0]
+
+
+def _kernel_options(query: torch.Tensor) -> dict | None:
+    """The FlexAttention tiles tuned for ``query``'s head width on its GPU; ``None`` leaves Inductor's defaults."""
+    if query.dtype not in (torch.bfloat16, torch.float16):
+        return None
+    if query.shape[-1] == _TUNED_HEAD_DIM and is_blackwell_gpu():
+        return _SM100_SLIDING_KERNEL_OPTIONS
+    if query.shape[-1] == 64 and query.is_cuda and _capability_major(query.device) in _HEAD_DIM_64_CAPABILITY_MAJORS:
+        return _HEAD_DIM_64_KERNEL_OPTIONS
+    return None
+
+
 def _block_sparse_attention(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -192,26 +219,22 @@ def _block_sparse_attention(
     if records_grad:
         # A frozen input joins as a detached leaf, so the graph never depends on which projections train.
         query, key, value = (t if t.requires_grad else t.detach().requires_grad_() for t in (query, key, value))
-    tuned = (
-        query.dtype in (torch.bfloat16, torch.float16) and query.shape[-1] == _TUNED_HEAD_DIM and is_blackwell_gpu()
-    )
-    kernel_options = _SM100_SLIDING_KERNEL_OPTIONS if tuned else None
+    kernel_options = _kernel_options(query)
     rows = zip(_padded_rows(query), _padded_rows(key), _padded_rows(value), block_masks, strict=True)
     with torch.set_grad_enabled(records_grad), torch.autocast(query.device.type, enabled=False):
-        out = torch.cat(
-            [
-                _compiled_flex(
-                    q,
-                    k,
-                    v,
-                    block_mask=block_mask,
-                    scale=scaling,
-                    enable_gqa=query.shape[1] != key.shape[1],
-                    kernel_options=kernel_options,
-                )
-                for q, k, v, block_mask in rows
-            ]
-        )
+        outs = [
+            _compiled_flex(
+                q,
+                k,
+                v,
+                block_mask=block_mask,
+                scale=scaling,
+                enable_gqa=query.shape[1] != key.shape[1],
+                kernel_options=kernel_options,
+            )
+            for q, k, v, block_mask in rows
+        ]
+    out = outs[0] if len(outs) == 1 else torch.cat(outs)  # cat copies even a single row
     return out[:, :, :q_len].transpose(1, 2).contiguous()
 
 
