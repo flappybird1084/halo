@@ -531,6 +531,7 @@ def test_compiled_kernel_matches_a_lone_tensor_launch(grad_dtype, has_scale, div
                 "HAS_GRAD_SCALE",
                 "HAS_SKIP",
                 "SKIPS_UNTOUCHED",
+                "COMPACT_MOMENTS",
                 *specialization,
                 "TABLE_SIZE",
                 "BLOCKS_PER_PROGRAM",
@@ -548,6 +549,7 @@ def test_compiled_kernel_matches_a_lone_tensor_launch(grad_dtype, has_scale, div
             "HAS_GRAD_SCALE": has_scale,
             "HAS_SKIP": has_skip,
             "SKIPS_UNTOUCHED": False,
+            "COMPACT_MOMENTS": False,
             "TABLE_SIZE": _MAX_TENSORS_PER_LAUNCH
             if divmod(target.arch, 10) in _MULTI_TENSOR_LAUNCH_CAPABILITIES
             else 1,

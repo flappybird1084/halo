@@ -15,7 +15,17 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
-from halo.env import env_flag
+from halo.env import adamw_moment_bits, env_flag
+from halo.optimizers.compact_moments import (
+    decode_first_moment,
+    decode_second_moment,
+    encode_first_moment,
+    encode_second_moment,
+    first_moment_code,
+    load_first_moment,
+    load_second_moment,
+    second_moment_code,
+)
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -118,6 +128,7 @@ def _adam_bf16_sr_kernel(
     HAS_GRAD_SCALE: tl.constexpr,
     HAS_SKIP: tl.constexpr,
     SKIPS_UNTOUCHED: tl.constexpr,
+    COMPACT_MOMENTS: tl.constexpr,
     NUMEL_DIVISIBLE: tl.constexpr,
     P_ALIGNED: tl.constexpr,
     GRAD_ALIGNED: tl.constexpr,
@@ -134,7 +145,8 @@ def _adam_bf16_sr_kernel(
     association included, depends on them, so a tensor matches its lone launch bit for bit only under its own flags.
     ``num_tensors`` is unspecialized, so how many tensors a launch steps selects no variant. ``SKIPS_UNTOUCHED``, for a
     lone tensor without weight decay, leaves a block alone while its moments are zero and its gradient is: the step
-    would write back the bits it read. ``touched_ptr`` holds a byte per block, set once the block is stepped."""
+    would write back the bits it read. ``touched_ptr`` holds a byte per block, set once the block is stepped. ``COMPACT_MOMENTS`` reads and writes the
+    one-byte moments of :mod:`~halo.optimizers.compact_moments`, both stochastically rounded."""
     # One Philox call per lane of four elements: 4 x 32 bits give each element two 16-bit draws (high half for the
     # second moment, low half for the weight). A call per element would make the Philox rounds the bound over memory.
     QUARTER: tl.constexpr = BLOCK_SIZE // 4
@@ -186,8 +198,12 @@ def _adam_bf16_sr_kernel(
             if HAS_GRAD_SCALE:
                 scale = tl.load(grad_scale_ptr).to(grad_raw.dtype).to(tl.float32)
                 grad = (grad * scale).to(grad_raw.dtype).to(tl.float32)
-            ea = tl.load(ea_base + ea_off + offsets, mask=mask).to(tl.float32)
-            easq = tl.load(easq_base + easq_off + offsets, mask=mask).to(tl.float32)
+            if COMPACT_MOMENTS:
+                ea = load_first_moment(tl.load(ea_base + ea_off + offsets, mask=mask))
+                easq = load_second_moment(tl.load(easq_base + easq_off + offsets, mask=mask))
+            else:
+                ea = tl.load(ea_base + ea_off + offsets, mask=mask).to(tl.float32)
+                easq = tl.load(easq_base + easq_off + offsets, mask=mask).to(tl.float32)
 
             # Read here: hoisted, they change sm_100/sm_103's f32x2 pairing against the per-parameter kernel.
             one_minus_beta1 = tl.load(hparam_table + _ROW_ONE_MINUS_BETA1 * num_tensors + tensor)
@@ -195,16 +211,24 @@ def _adam_bf16_sr_kernel(
             ea = tl.fma(one_minus_beta1, grad, beta1 * ea)
             easq = tl.fma(one_minus_beta2 * grad, grad, beta2 * easq)
 
-            # exp_avg is a signed ~zero-mean EMA, so nearest rounding is already unbiased.
-            tl.store(ea_base + ea_off + offsets, ea.to(tl.bfloat16), mask=mask)
+            if not COMPACT_MOMENTS:
+                # exp_avg is a signed ~zero-mean EMA, so nearest rounding is already unbiased.
+                tl.store(ea_base + ea_off + offsets, ea.to(tl.bfloat16), mask=mask)
 
             r0, r1, r2, r3 = tl.randint4x(seed, block * QUARTER + lane)
             bits = tl.reshape(tl.join(tl.join(r0, r1), tl.join(r2, r3)), (QUARTER, 4)).to(tl.uint32, bitcast=True)
             easq_noise = (bits >> 16).to(tl.int32)
             rand_noise = (bits & 0xFFFF).to(tl.int32)
 
-            # Near the bf16 underflow floor nearest rounding biases this accumulator, and the step, by tens of percent.
-            tl.store(easq_base + easq_off + offsets, sr_round_to_bf16(easq, easq_noise), mask=mask)
+            if COMPACT_MOMENTS:
+                # A third draw, independent of each of the other two taken alone.
+                ea_code = first_moment_code(ea, easq_noise ^ rand_noise)
+                tl.store(ea_base + ea_off + offsets, ea_code, mask=mask)
+                tl.store(easq_base + easq_off + offsets, second_moment_code(easq, easq_noise), mask=mask)
+            else:
+                # Near the bf16 underflow floor nearest rounding biases this accumulator, and the step, by tens of
+                # percent.
+                tl.store(easq_base + easq_off + offsets, sr_round_to_bf16(easq, easq_noise), mask=mask)
 
             # The weight update reads the un-rounded second moment.
             p = p * wd_factor
@@ -334,6 +358,7 @@ def _launch_fused(
         HAS_GRAD_SCALE=grad_scale is not None,
         HAS_SKIP=skip is not None,
         SKIPS_UNTOUCHED=touched is not None,
+        COMPACT_MOMENTS=exp_avg.dtype == torch.uint8,
         TABLE_SIZE=table_size,
         BLOCKS_PER_PROGRAM=_BLOCKS_PER_PROGRAM,
         BLOCK_SIZE=SR_BLOCK_SIZE,
@@ -382,19 +407,26 @@ def _eager_adam_bf16_step(
     grad_scale: Tensor | None = None,
     skip: Tensor | None = None,
 ):
-    """Eager Adam step for one bf16 parameter, seeding its two SR writes with ``sr_seeds``."""
+    """Eager Adam step for one bf16 parameter, seeding its SR writes with ``sr_seeds``. One-byte moments
+    (:mod:`~halo.optimizers.compact_moments`) draw both their roundings from the second moment's seed."""
     easq_seed, weight_seed = sr_seeds
     p_data = to_local(p).detach()
     grad_fp32 = _scaled_grad(to_local(grad), grad_scale).float()
     exp_avg = to_local(exp_avg)
     exp_avg_sq = to_local(exp_avg_sq)
+    compact = exp_avg.dtype == torch.uint8
+    if compact:
+        generator = torch.Generator(device=exp_avg.device).manual_seed(easq_seed)
+        easq_noise, ea_noise = torch.randint(
+            0, 0x10000, (2, *exp_avg.shape), dtype=torch.int32, device=exp_avg.device, generator=generator
+        )
 
     # In fp32, as in the kernel, since in-place bf16 ops would lose small gradients.
-    ea_fp32 = exp_avg.float()
+    ea_fp32 = decode_first_moment(exp_avg) if compact else exp_avg.float()
     ea_fp32.mul_(beta1).add_(grad_fp32, alpha=1.0 - beta1)
-    write_unless_skipped(exp_avg, ea_fp32.bfloat16(), skip)
+    write_unless_skipped(exp_avg, encode_first_moment(ea_fp32, ea_noise) if compact else ea_fp32.bfloat16(), skip)
 
-    easq_fp32 = exp_avg_sq.float()
+    easq_fp32 = decode_second_moment(exp_avg_sq) if compact else exp_avg_sq.float()
     easq_fp32.mul_(beta2).addcmul_(grad_fp32, grad_fp32, value=1.0 - beta2)
 
     # sqrt() stays out of place, as the SR store below reads the un-rounded second moment.
@@ -403,7 +435,10 @@ def _eager_adam_bf16_step(
     p_fp32.addcdiv_(ea_fp32, denom, value=-step_size)
     del denom
 
-    write_unless_skipped(exp_avg_sq, stochastic_round_to_bf16(easq_fp32, seed=easq_seed), skip)
+    easq_stored = (
+        encode_second_moment(easq_fp32, easq_noise) if compact else stochastic_round_to_bf16(easq_fp32, seed=easq_seed)
+    )
+    write_unless_skipped(exp_avg_sq, easq_stored, skip)
     write_unless_skipped(p_data, stochastic_round_to_bf16(p_fp32, seed=weight_seed), skip)
     # A DTensor's copy_ bumps only the local shard's counter, not the wrapper's cached_fake_quant reads.
     torch.autograd.graph.increment_version(p)
@@ -411,7 +446,9 @@ def _eager_adam_bf16_step(
 
 class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
     """bf16 params take the fused Triton step (eager with ``use_triton=False`` or off CUDA), many per launch on
-    sm_100/103 and one elsewhere; fp32 params (``fp32_router`` / ``fp32_experts``) take plain AdamW."""
+    sm_100/103 and one elsewhere; fp32 params (``fp32_router`` / ``fp32_experts``) take plain AdamW. ``moment_bits``
+    8 (default ``HALO_ADAMW_MOMENT_BITS``, 16) holds the bf16 params' moments in one byte each, a lower-precision
+    optimizer state that neither loads nor is loaded by a 16-bit one."""
 
     def __init__(
         self,
@@ -422,6 +459,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         weight_decay: float = 0.01,
         use_triton: bool = True,
         row_sparse: Iterable[str] = (),
+        moment_bits: int | None = None,
     ):
         if lr < 0.0:
             raise ValueError(f"Invalid learning rate: {lr}")
@@ -435,6 +473,9 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         super().__init__(params, {"lr": lr, "betas": betas, "eps": eps, "weight_decay": weight_decay})
         require_param_names(self.param_groups, type(self).__name__)
         self._use_triton = use_triton
+        self._moment_bits = adamw_moment_bits() if moment_bits is None else moment_bits
+        if self._moment_bits not in (8, 16):
+            raise ValueError(f"AdamWBF16 holds moments in 16 or 8 bits, got moment_bits={moment_bits}")
         self._grad_scale: Tensor | None = None
         # Names of parameters whose gradient is zero outside the rows a batch reads (an embedding table), and the
         # flags of the blocks each has stepped beside the moments the flags describe.
@@ -451,6 +492,36 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         # A scale deferred for gradients that are being discarded must not reach the next step's.
         self._grad_scale = None
         super().zero_grad(set_to_none=set_to_none)
+
+    def _moment_dtype(self, p: Tensor) -> torch.dtype:
+        return torch.uint8 if self._moment_bits == 8 and p.dtype == torch.bfloat16 else p.dtype
+
+    def _require_moment_format(self, p: Tensor, held: torch.dtype) -> None:
+        """One-byte and bf16 moments are different numbers under one key, so neither is stepped as the other."""
+        expected = self._moment_dtype(p)
+        if held != expected and torch.uint8 in (held, expected):
+            raise ValueError(
+                f"AdamWBF16 was built for {self._moment_bits}-bit moments ({expected} for a {p.dtype} parameter) but "
+                f"its state holds {held}: the state was saved under another HALO_ADAMW_MOMENT_BITS. Resume with the "
+                f"value the checkpoint was written under; the two formats do not convert."
+            )
+
+    def load_state_dict(self, state_dict: dict) -> None:
+        """torch casts every loaded state tensor to its parameter's dtype, which would turn one-byte codes into the
+        floats 0..255 and bf16 moments into codes: the saved format is checked first and the codes put back as saved."""
+        saved_ids = [saved_id for group in state_dict["param_groups"] for saved_id in group["params"]]
+        params = [p for group in self.param_groups for p in group["params"]]
+        codes = []
+        for saved_id, p in zip(saved_ids, params, strict=False):
+            saved = state_dict["state"].get(saved_id, {})
+            for key in ("exp_avg", "exp_avg_sq"):
+                if key in saved:
+                    self._require_moment_format(p, saved[key].dtype)
+                    if saved[key].dtype == torch.uint8:
+                        codes.append((p, key, saved[key]))
+        super().load_state_dict(state_dict)
+        for p, key, saved in codes:
+            self.state[p][key] = saved.to(device=self.state[p][key].device, copy=True)
 
     @staticmethod
     def _block_flags(state: dict, touched: bool) -> tuple[Tensor, Tensor, Tensor, tuple[int, int]]:
@@ -499,10 +570,12 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 state = self.state[p]
                 if not state:
                     state["step"] = 0
-                    state["exp_avg"] = torch.zeros_like(p)
-                    state["exp_avg_sq"] = torch.zeros_like(p)
+                    state["exp_avg"] = torch.zeros_like(p, dtype=self._moment_dtype(p))
+                    state["exp_avg_sq"] = torch.zeros_like(p, dtype=self._moment_dtype(p))
                     if name in self._row_sparse:
                         self._touched_blocks[p] = self._block_flags(state, touched=False)
+                else:
+                    self._require_moment_format(p, state["exp_avg"].dtype)
                 state["step"] += 1
                 if p.grad is None:
                     continue
@@ -594,6 +667,8 @@ def adamw_bf16_optimizer_from_args(model: torch.nn.Module, args: Any, decay_para
             if launch_device is None
             else f"fused Triton step, up to {_tensors_per_launch(launch_device)} per launch"
         )
+        if optimizer._moment_bits == 8:
+            bf16_step += ", 8-bit moments (HALO_ADAMW_MOMENT_BITS=8: lower-precision optimizer state)"
         logger.info(
             f"✓ AdamWBF16 optimizer: {bf16_count / 1e6:.1f}M bf16 params (SR, {bf16_step}), "
             f"{fp32_count / 1e6:.1f}M fp32 params (standard)"

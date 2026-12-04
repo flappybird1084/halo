@@ -87,6 +87,15 @@ def env_float(name: str, default: float | None) -> float | None:
     return default
 
 
+def adamw_moment_bits() -> int:
+    """``HALO_ADAMW_MOMENT_BITS``: 16 (bf16 moments, the default) or 8, AdamWBF16's one-byte stochastically rounded
+    moments, which change the optimizer state's precision. Any other value raises: a typo must not pick a format."""
+    bits = env_int("HALO_ADAMW_MOMENT_BITS", 16)
+    if bits not in (8, 16):
+        raise ValueError(f"HALO_ADAMW_MOMENT_BITS={bits} is not a moment width AdamWBF16 has: set 16 (default) or 8")
+    return bits
+
+
 def env_positive_int(name: str, default: int) -> int:
     """Integer env var that must be >= 1 (a ``0`` timeout would expire at once); else warns and falls back."""
     value = env_int(name, default)
