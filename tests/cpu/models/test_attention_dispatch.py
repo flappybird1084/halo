@@ -138,7 +138,13 @@ def test_below_sm80_only_an_unpinned_pick_moves_off_fa2(capability, requested, r
 
 @pytest.mark.parametrize(
     ("capability", "is_blackwell", "is_hopper"),
-    [((9, 0), False, True), ((10, 0), True, False), ((10, 3), True, False), ((11, 0), True, False)],
+    [
+        ((9, 0), False, True),
+        ((10, 0), True, False),
+        ((10, 3), True, False),
+        ((11, 0), True, False),
+        ((12, 0), True, False),
+    ],
 )
 def test_arch_predicates_classify_the_capability_range(capability, is_blackwell, is_hopper):
     """A test stopping at major 10 makes the attention dispatch pick FA4 while the CP resolver falls back to FA2."""
@@ -148,6 +154,7 @@ def test_arch_predicates_classify_the_capability_range(capability, is_blackwell,
     ):
         assert hardware.is_blackwell_gpu() is is_blackwell
         assert hardware.is_hopper_gpu() is is_hopper
+        assert hardware.is_consumer_blackwell_gpu() is (capability[0] == 12)
 
 
 @pytest.mark.parametrize("capability", [(10, 0), (10, 3), (11, 0)])
@@ -188,6 +195,7 @@ def test_context_parallelism_resolves_fa4_over_the_same_capability_range(capabil
         ((9, 0), True, "flash_attention_3"),
         ((10, 0), True, "flash_attention_4"),
         ((11, 0), True, "flash_attention_4"),
+        ((12, 0), True, "flash_attention_2"),
         ((10, 0), False, "flash_attention_2"),
         ((8, 0), True, "flash_attention_2"),
     ],

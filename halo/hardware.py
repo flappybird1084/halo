@@ -36,6 +36,12 @@ def is_blackwell_gpu() -> bool:
     return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10
 
 
+def is_consumer_blackwell_gpu() -> bool:
+    """Consumer and workstation Blackwell (SM12x, RTX PRO 6000): no tcgen05, so FA4 runs its SM120 path, which refuses
+    learnable sinks."""
+    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 12
+
+
 def is_hopper_gpu() -> bool:
     """Hopper (SM90), the FA3 architecture."""
     return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9

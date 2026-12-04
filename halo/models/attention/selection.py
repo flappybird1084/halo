@@ -13,7 +13,7 @@ import torch
 from transformers import AutoModel, AutoModelForCausalLM, AutoModelForImageTextToText
 from transformers.utils import is_flash_attn_2_available
 
-from halo.hardware import is_blackwell_gpu, is_hopper_gpu, supports_flash_attention
+from halo.hardware import is_blackwell_gpu, is_consumer_blackwell_gpu, is_hopper_gpu, supports_flash_attention
 from halo.kernels.jit_cache import ensure_fa4_kernel_cache_env
 from halo.models.attention.gpt_oss_sinks import (
     RESOLVED_SINKS_RESET_ATTR,
@@ -104,7 +104,7 @@ def _flash_build_imports(attn_impl: str) -> bool:
 
 def preferred_flash_impl(*, allow_fa4: bool = True) -> str:
     """By GPU architecture alone; whether its build imports is each caller's own probe."""
-    if allow_fa4 and is_blackwell_gpu():
+    if allow_fa4 and is_blackwell_gpu() and not is_consumer_blackwell_gpu():
         return "flash_attention_4"
     if is_hopper_gpu():
         return "flash_attention_3"
