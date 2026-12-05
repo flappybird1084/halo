@@ -153,3 +153,7 @@ def test_steps_unwrap_the_model_once_and_read_the_coefficient_live(tmp_path, mon
 
     assert unwraps == [trainer.model]
     assert reweighed - loss == pytest.approx(2 * COEF * aux, rel=1e-4)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

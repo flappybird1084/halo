@@ -23,8 +23,8 @@ from torch.distributed.tensor import DTensor
 from torch.distributed.utils import _apply_to_tensors
 from transformers.modeling_utils import PreTrainedModel
 
+from halo.distributed.fp8_weight_allgather import MXFP8WeightAllGather, fp8_weight_all_gather_enabled
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
-from halo.kernels.lowp.fp8_allgather import MXFP8WeightAllGather, fp8_weight_all_gather_enabled
 from halo.models.introspection.loops import module_calls
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import (

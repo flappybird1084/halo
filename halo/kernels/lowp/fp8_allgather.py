@@ -1,34 +1,14 @@
-"""Opt-in MXFP8 all-gather of FSDP2 decoder-layer weights (``HALO_FP8_WEIGHT_ALLGATHER=1``), for PCIe-only nodes where
-the bf16 gather is the step's critical path. Each rank casts its bf16 shard to e4m3 with one e8m0 scale per 32
-contiguous values, the ranks gather codes and scales (about half the bytes), and each rank dequantizes the gathered
-copy to bf16 for compute. Masters, gradients and optimizer state stay bf16; only the gathered weights the forward and
-the input gradient read are MXFP8-rounded, so a run's loss moves within quantization error, not bit for bit.
-
-The cast is :func:`halo.kernels.lowp.quantization.quantize_mxfp8`'s, blocked along the flat shard."""
+"""MXFP8 cast of a flat bf16 buffer for the FP8 weight all-gather: e4m3 codes with one e8m0 scale per 32 contiguous
+values, the inverse back to bf16. Bit for bit :func:`halo.kernels.lowp.quantization.quantize_mxfp8`'s cast."""
 
 from __future__ import annotations
 
 import torch
-import torch.distributed as dist
 import triton
 import triton.language as tl
-from torch.distributed.fsdp._fully_shard._fsdp_api import AllGather
 
-from halo.env import env_flag
-from halo.hardware import is_consumer_blackwell_gpu
-
-FP8_WEIGHT_ALLGATHER_ENV = "HALO_FP8_WEIGHT_ALLGATHER"
 MX_BLOCK = 32
-# NCCL moves a MiB-aligned buffer up to 10% faster than FSDP's unaligned shard sizes on PCIe.
-SEGMENT_ALIGN = 1 << 20
-# Shards below this gather as bf16: the cast launches outweigh the bytes saved.
-MIN_ELEMENTS = 1 << 20
 ROWS = 64  # MX blocks per program
-
-
-def fp8_weight_all_gather_enabled() -> bool:
-    """On by default on SM12x (RTX PRO 6000), whose GPUs share only PCIe; elsewhere NVLink makes the bf16 gather cheap."""
-    return env_flag(FP8_WEIGHT_ALLGATHER_ENV, is_consumer_blackwell_gpu())
 
 
 @triton.jit
@@ -75,34 +55,3 @@ def quantize(src: torch.Tensor, codes: torch.Tensor, scales: torch.Tensor) -> No
 def dequantize(codes: torch.Tensor, scales: torch.Tensor, dst: torch.Tensor) -> None:
     n = dst.numel()
     _dequantize_kernel[(triton.cdiv(triton.cdiv(n, MX_BLOCK), ROWS),)](codes, scales, dst, n, ROWS=ROWS, num_warps=4)
-
-
-def _segment(n: int) -> tuple[int, int]:
-    """(segment bytes, scales offset): the codes, then one scale per 32 values, padded to :data:`SEGMENT_ALIGN`."""
-    scales_off = n
-    used = scales_off + triton.cdiv(n, MX_BLOCK)
-    return triton.cdiv(used, SEGMENT_ALIGN) * SEGMENT_ALIGN, scales_off
-
-
-class MXFP8WeightAllGather(AllGather):
-    """FSDP2's all-gather of a decoder-layer unit's bf16 shard as MXFP8 codes and scales; other dtypes and small shards
-    gather as they are."""
-
-    def allocate(self, size, *, dtype, device):
-        return torch.empty(*size, dtype=dtype, device=device)
-
-    def __call__(self, output_tensor, input_tensor, group, async_op=False):
-        n = input_tensor.numel()
-        if input_tensor.dtype != torch.bfloat16 or n < MIN_ELEMENTS:
-            return dist.all_gather_into_tensor(output_tensor, input_tensor, group=group, async_op=async_op)
-        world = group.size()
-        seg, scales_off = _segment(n)
-        send = torch.empty(seg, dtype=torch.uint8, device=input_tensor.device)
-        quantize(input_tensor.reshape(-1), send[:n], send[scales_off:])
-        recv = torch.empty(world * seg, dtype=torch.uint8, device=input_tensor.device)
-        dist.all_gather_into_tensor(recv, send, group=group)
-        out = output_tensor.view(world, n)
-        for rank in range(world):
-            base = rank * seg
-            dequantize(recv[base : base + n], recv[base + scales_off : base + seg], out[rank])
-        return None
