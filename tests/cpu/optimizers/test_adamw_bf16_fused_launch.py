@@ -379,7 +379,9 @@ def test_step_launches_full_chunks_from_each_steps_tensors(monkeypatch, capabili
     monkeypatch.setattr(
         adamw_bf16,
         "_launch_fused",
-        lambda updates, index, _, __, scale, ___, table_size: launches.append((updates[:], index, scale, table_size)),
+        lambda updates, index, _, __, scale, ___, table_size, ____: launches.append(
+            (updates[:], index, scale, table_size)
+        ),
     )
     monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self)
     # Two full launches of the aligned key go out mid-step and leave it empty; the odd-sized key ends partial.
@@ -523,8 +525,18 @@ def test_compiled_kernel_matches_a_lone_tensor_launch(grad_dtype, has_scale, div
         "num_tensors": "i32",
         "grad_scale_ptr": scale_ptr,
         "skip_ptr": "*i1",
+        "touched_ptr": "*u8",
         **dict.fromkeys(
-            ("HAS_GRAD_SCALE", "HAS_SKIP", *specialization, "TABLE_SIZE", "BLOCKS_PER_PROGRAM", "BLOCK_SIZE"),
+            (
+                "HAS_GRAD_SCALE",
+                "HAS_SKIP",
+                "SKIPS_UNTOUCHED",
+                "COMPACT_MOMENTS",
+                *specialization,
+                "TABLE_SIZE",
+                "BLOCKS_PER_PROGRAM",
+                "BLOCK_SIZE",
+            ),
             "constexpr",
         ),
     }
@@ -536,6 +548,8 @@ def test_compiled_kernel_matches_a_lone_tensor_launch(grad_dtype, has_scale, div
         {
             "HAS_GRAD_SCALE": has_scale,
             "HAS_SKIP": has_skip,
+            "SKIPS_UNTOUCHED": False,
+            "COMPACT_MOMENTS": False,
             "TABLE_SIZE": _MAX_TENSORS_PER_LAUNCH
             if divmod(target.arch, 10) in _MULTI_TENSOR_LAUNCH_CAPABILITIES
             else 1,
@@ -563,6 +577,22 @@ def test_compiled_kernel_matches_a_lone_tensor_launch(grad_dtype, has_scale, div
     assert data_accesses(fused["ptx"]) == expected
     assert float_ops(fused["ptx"]) == float_ops(oracle["ptx"])
     assert _GLOBAL_ACCESS.findall(fused["ptx"]).count(_SKIP_FLAG_LOAD) == int(has_skip)
+
+
+@pytest.mark.parametrize(
+    ("switch", "named"), [(None, {"embed.weight"}), ("0", set())], ids=["default", "switched_off"]
+)
+def test_only_embedding_tables_skip_untouched_blocks(monkeypatch, switch, named):
+    """An embedding's gradient is zero outside the rows a batch reads; a linear weight's is dense."""
+    if switch is not None:
+        monkeypatch.setenv("HALO_ADAMW_SKIP_UNTOUCHED_BLOCKS", switch)
+    model = nn.Module()
+    model.embed = nn.Embedding(8, 4, dtype=torch.bfloat16)
+    model.head = nn.Linear(4, 8, dtype=torch.bfloat16)
+    args = types.SimpleNamespace(
+        weight_decay=0.0, learning_rate=1e-3, adam_beta1=0.9, adam_beta2=0.95, adam_epsilon=1e-8
+    )
+    assert adamw_bf16_optimizer_from_args(model, args, ["head.weight"])._row_sparse == named
 
 
 def test_lookup_matches_the_block_scan_interpreted():

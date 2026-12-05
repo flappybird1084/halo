@@ -172,6 +172,28 @@ def test_tuned_tiles_match_sdpa_at_gemma4_shapes():
         assert fro_rel_err(got, want) < 2e-2
 
 
+def test_head_dim_64_tiles_are_bitwise_the_default_tiles():
+    """The 64-query forward tile keeps the key tile, hence every sum's order: outputs and gradients are bitwise those
+    of Inductor's default tiles."""
+    seq, heads, kv_heads, dim = 1024, 64, 8, 64  # GptOss's sliding call
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    shape = {"device": "cuda", "dtype": torch.bfloat16, "generator": generator}
+    q, k, v = (torch.randn(1, h, seq, dim, **shape) for h in (heads, kv_heads, kv_heads))
+    block_masks = sdpa_flex_sliding.row_block_masks(_sliding_mask([seq])[None, None])
+    assert sdpa_flex_sliding._kernel_options(q.float()) is None
+    with patch.object(sdpa_flex_sliding, "_HEAD_DIM_64_CAPABILITY_MAJORS", (torch.cuda.get_device_capability()[0],)):
+        assert sdpa_flex_sliding._kernel_options(q) is sdpa_flex_sliding._HEAD_DIM_64_KERNEL_OPTIONS
+    results = []
+    for majors in ((torch.cuda.get_device_capability()[0],), ()):
+        leaves = [t.clone().requires_grad_() for t in (q, k, v)]
+        with patch.object(sdpa_flex_sliding, "_HEAD_DIM_64_CAPABILITY_MAJORS", majors):
+            out = sdpa_flex_sliding._block_sparse_attention(*leaves, block_masks, 0.125)
+        out.float().square().sum().backward()
+        results.append([out.detach(), *(leaf.grad for leaf in leaves)])
+    for name, tuned, default in zip(("output", "dq", "dk", "dv"), *results, strict=True):
+        assert torch.equal(tuned, default), f"{name} differs under the 64-query tile"
+
+
 def test_bf16_model_error_is_within_the_sdpa_noise_floor():
     """bf16 gradients of two correct implementations already differ, so against an fp32 SDPA reference the flex model's
     bf16 error must stay within twice SDPA's own, parameter by parameter."""
@@ -377,6 +399,22 @@ def test_block_masks_live_and_die_with_their_mask():
     assert not torch.equal(stale.kv_num_blocks, expected.kv_num_blocks)  # Premise: a stale mask would show.
     assert torch.equal(b[0].kv_num_blocks, expected.kv_num_blocks)
     assert torch.equal(b[0].full_kv_num_blocks, expected.full_kv_num_blocks)
+
+
+def test_rows_holding_one_mask_share_its_block_mask():
+    """An unpadded batch builds one block mask for all its rows, equal to the one a row builds alone; a batch with a
+    padded row builds one per row."""
+    seq, batch = 300, 4
+    dense = _sliding_mask([seq]).expand(batch, 1, seq, seq).clone()
+    masks = sdpa_flex_sliding.row_block_masks(dense)
+    alone = sdpa_flex_sliding.row_block_masks(_sliding_mask([seq])[None, None])[0]
+    assert len(masks) == batch and all(mask is masks[0] for mask in masks)
+    for name in ("kv_num_blocks", "kv_indices", "full_kv_num_blocks", "full_kv_indices"):
+        assert torch.equal(getattr(masks[0], name), getattr(alone, name)), name
+    dense = dense.clone()
+    dense[-1, :, :, :100] = False
+    padded = sdpa_flex_sliding.row_block_masks(dense)
+    assert len({id(mask) for mask in padded}) == batch
 
 
 def test_building_block_masks_holds_no_copy_of_the_mask():
@@ -697,6 +735,9 @@ def run(ctx) -> dict:
     )
     record_check(checks, "tuned_tiles_match_sdpa_at_gemma4_shapes", test_tuned_tiles_match_sdpa_at_gemma4_shapes)
     record_check(
+        checks, "head_dim_64_tiles_are_bitwise_the_default_tiles", test_head_dim_64_tiles_are_bitwise_the_default_tiles
+    )
+    record_check(
         checks, "bf16_model_error_is_within_the_sdpa_noise_floor", test_bf16_model_error_is_within_the_sdpa_noise_floor
     )
     record_check(checks, "global_layers_leave_matmul_past_the_budget", test_global_layers_leave_matmul_past_the_budget)
@@ -708,6 +749,7 @@ def run(ctx) -> dict:
     record_check(checks, "global_score_gemm_follows_autocast", test_global_score_gemm_follows_autocast)
     record_check(checks, "bidirectional_modules_keep_sdpa", test_bidirectional_modules_keep_sdpa)
     record_check(checks, "block_masks_live_and_die_with_their_mask", test_block_masks_live_and_die_with_their_mask)
+    record_check(checks, "rows_holding_one_mask_share_its_block_mask", test_rows_holding_one_mask_share_its_block_mask)
     record_check(
         checks, "building_block_masks_holds_no_copy_of_the_mask", test_building_block_masks_holds_no_copy_of_the_mask
     )

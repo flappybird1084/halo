@@ -47,6 +47,7 @@ from halo.models.gradient_checkpointing_plan import (
     apply_checkpointing_policy,
     candidate_policies,
     checkpointed_layer_count,
+    is_layer_checkpointed,
     plan_budget_bytes,
     plan_layers,
     predict_peak,
@@ -221,7 +222,7 @@ def _measured(kind: str, tracker: _LiveBytes, batch: int = 1, seq: int = SEQ, ac
         reset_peak=False,
     )
     reading = probe.close()
-    assert reading.peak == peak < SPIKE_BYTES
+    assert peak <= reading.peak < SPIKE_BYTES  # the ledger keeps only the last phase the probe reset it for
     return model, optimizer, reading
 
 
@@ -231,7 +232,7 @@ def test_one_checkpointed_step_predicts_every_relaxed_policy_and_numerics_do_not
     model, optimizer, reading = _measured(kind, tracker)
     # The measuring step's early-stop-off recompute moves no peak.
     assert _train_step(model, optimizer, tracker) == reading.peak
-    for k in (CHECKPOINTING_OFF, 4, 2):
+    for k in (CHECKPOINTING_OFF, 4, 2, -3, -8):
         apply_checkpointing_policy(model, k)
         measured = _train_step(model, optimizer, tracker)
         predicted = predict_peak(reading, LAYERS, k)
@@ -243,7 +244,7 @@ def test_one_checkpointed_step_predicts_every_relaxed_policy_and_numerics_do_not
     reference = _enabled(kind)
     reference.load_state_dict(model.state_dict())
     loss_full, grads_full = _grads(reference)
-    for k in (CHECKPOINTING_OFF, 4, 2):
+    for k in (CHECKPOINTING_OFF, 4, 2, -3, -8):
         apply_checkpointing_policy(model, k)
         loss, grads = _grads(model)
         assert loss == loss_full and all(torch.equal(grads[n], grads_full[n]) for n in grads_full), k
@@ -255,7 +256,7 @@ def test_the_prediction_holds_under_gradient_accumulation(kind):
     micro-step's first recompute."""
     tracker = _LiveBytes()
     model, optimizer, reading = _measured(kind, tracker, accumulation=2)
-    for k in (CHECKPOINTING_OFF, 4, 2):
+    for k in (CHECKPOINTING_OFF, 4, 2, -3, -8):
         apply_checkpointing_policy(model, k)
         measured = _train_step(model, optimizer, tracker, accumulation=2)
         predicted = predict_peak(reading, LAYERS, k)
@@ -267,8 +268,8 @@ def test_the_backward_peak_keeps_the_optimizer_phase_out_of_the_relaxed_predicti
     the fully checkpointed step's peak (short rows, few activations)."""
     tracker = _LiveBytes()
     model, optimizer, reading = _measured("dense", tracker, seq=SEQ // 4)
-    assert reading.peak > reading.backward_peak
-    unsplit = dataclasses.replace(reading, backward_peak=reading.peak)
+    assert reading.peak > max(reading.layer_peaks)
+    unsplit = dataclasses.replace(reading, layer_peaks=(reading.peak,) * LAYERS)
     for k in (CHECKPOINTING_OFF, 2):
         apply_checkpointing_policy(model, k)
         measured = _train_step(model, optimizer, tracker, seq=SEQ // 4)
@@ -323,7 +324,7 @@ def test_the_plan_counts_and_sets_the_text_decoder_layers_on_every_family(name):
     for k in candidate_policies(text_layers):
         assert apply_checkpointing_policy(model, k) == checkpointed_layer_count(text_layers, k), k
         assert [layer.gradient_checkpointing for layer in layers] == [
-            k != CHECKPOINTING_OFF and i % k == 0 for i in range(text_layers)
+            is_layer_checkpointed(i, k) for i in range(text_layers)
         ], k
         assert all(m.gradient_checkpointing for m in others)
 
@@ -332,7 +333,7 @@ def _memory(**fields) -> StepMemory:
     base = {
         "peak": 100,
         "head_phase_peak": 90,
-        "backward_peak": 100,
+        "layer_peaks": (100,) * LAYERS,
         "layer_recompute_bytes": 11,
         "layer_input_bytes": 1,
         "reserved_peak": 100,
@@ -343,30 +344,48 @@ def _memory(**fields) -> StepMemory:
 
 def test_resolve_policy_takes_the_least_recompute_that_fits_a_reserved_and_non_torch_net_budget():
     step = _memory()
-    assert candidate_policies(LAYERS) == [CHECKPOINTING_OFF, 8, 4, 3, 2, 1]
-    # Past off every policy checkpoints at least an eighth of the layers.
-    assert candidate_policies(40) == [CHECKPOINTING_OFF, 8, 4, 3, 2, 1]
+    # A negative k checkpoints all but every k-th layer: at 8 layers 6 and 7, where every 2 checkpoints 4.
+    assert candidate_policies(LAYERS) == [CHECKPOINTING_OFF, 8, 4, 3, 2, -3, -8, 1]
+    assert [is_layer_checkpointed(i, -3) for i in range(LAYERS)] == [True, True, False] * 2 + [True, True]
+    # Past off every policy checkpoints at least an eighth of the layers, and before full leaves an eighth plain.
+    assert candidate_policies(40) == [CHECKPOINTING_OFF, 8, 4, 3, 2, -3, -4, -8, 1]
     assert candidate_policies(3) == [CHECKPOINTING_OFF, 3, 2, 1]
     assert candidate_policies(1) == [CHECKPOINTING_OFF, 1]
-    # Every step checkpoints more layers than the last; at 4, 5 and 9 layers two policies would checkpoint as many.
-    for layers, policies in {4: [4, 3], 5: [4, 2], 6: [4, 2], 9: [8, 4, 2]}.items():
+    # Every step checkpoints more layers than the last; a policy that would checkpoint as many as one before it is out.
+    for layers, policies in {4: [4, 3, -3], 5: [4, 2, -3], 6: [4, 2, -3, -4], 9: [8, 4, 2, -3, -4, -8]}.items():
         assert candidate_policies(layers) == [CHECKPOINTING_OFF, *policies, 1], layers
     for layers in range(1, 65):
         counts = [checkpointed_layer_count(layers, k) for k in candidate_policies(layers)]
         assert counts == sorted(set(counts)) and counts[-1] == layers and counts[1] >= layers / 8, layers
+        assert layers < 8 or counts[-2] >= layers - layers // 8 - 1, layers
     assert resolve_policy(step, LAYERS, 10**9) == (CHECKPOINTING_OFF, predict_peak(step, LAYERS, CHECKPOINTING_OFF))
-    # off adds 8 * 10 to the head phase (170); every 4 checkpoints 2 layers: +60 -> head 150, backward 160.
-    assert resolve_policy(step, LAYERS, 160) == (4, 160)
+    # off adds 8 * 10 to the head phase (170); every 8 leaves 7 plain: head 160, and the top layer's backward holds
+    # the 6 below it (160).
+    assert resolve_policy(step, LAYERS, 160) == (8, 160)
+    # The backward allocates gradients as it descends: where the lowest layers peak, few plain layers are still held,
+    # so a step whose peak is there takes no checkpointing at no cost.
+    descending = _memory(head_phase_peak=20, layer_peaks=tuple(100 - 10 * i for i in range(LAYERS)))
+    assert predict_peak(descending, LAYERS, CHECKPOINTING_OFF) == 100
+    assert predict_peak(_memory(layer_peaks=(100,) * LAYERS), LAYERS, CHECKPOINTING_OFF) == 170
     assert resolve_policy(step, LAYERS, 99)[0] == 1  # nothing lighter fits
     # A floor bounds the choice from below and never relaxes what the budget needs.
     assert resolve_policy(step, LAYERS, 10**9, floor_index=1)[0] == 8
-    assert resolve_policy(step, LAYERS, 160, floor_index=1)[0] == 4
-    assert resolve_policy(step, LAYERS, 10**9, floor_index=5)[0] == 1
+    assert resolve_policy(step, LAYERS, 160, floor_index=2) == (4, 150)
+    assert resolve_policy(step, LAYERS, 10**9, floor_index=7)[0] == 1
+    # One plain layer fits where two do not: the top one, held through the head phase alone.
+    assert resolve_policy(step, LAYERS, 115) == (-8, 100)
     # The optimizer phase is the same under every policy, so it floors the prediction.
     assert predict_peak(_memory(peak=300), LAYERS, CHECKPOINTING_OFF) == 300
     assert plan_budget_bytes(step, 1000, ep_group_size=1) == 850
     assert plan_budget_bytes(step, 1000, ep_group_size=8) == 750
     assert plan_budget_bytes(_memory(non_torch_bytes=100), 1000, ep_group_size=1) == 750
+    # The env knob replaces either fraction, and a value that leaves the device no margin is refused.
+    knob = "HALO_GRADIENT_CHECKPOINTING_PLAN_BUDGET_FRACTION"
+    with mock.patch.dict(os.environ, {knob: "0.9"}):
+        assert plan_budget_bytes(step, 1000, ep_group_size=1) == plan_budget_bytes(step, 1000, ep_group_size=8) == 900
+    for refused in ("0.5", "0.96"):
+        with mock.patch.dict(os.environ, {knob: refused}), pytest.raises(ValueError, match=knob):
+            plan_budget_bytes(step, 1000, ep_group_size=1)
     # 25% fragmentation at the measured step: the device holds reserved bytes, so the allocated budget shrinks.
     assert plan_budget_bytes(_memory(reserved_peak=125), 1000, ep_group_size=1) == 680
 
@@ -399,7 +418,7 @@ _CLEAN = PlanContext(
         {"torch_compile": True},
         {"trains_on_generated_rollouts": True},
         {"auto_find_batch_size": True},
-        {"packed_rows": False},
+        {"packed_rows": None},
         {"multimodal_rows": True},
         {"looped_layers": True},
     ],
@@ -420,7 +439,7 @@ def _consensus_worker(rank: int, out_dir: str):
     local = _memory(
         peak=2600 + 150 * rank,
         head_phase_peak=2500 + 150 * rank,
-        backward_peak=2600 + 150 * rank,
+        layer_peaks=(2600 + 150 * rank,) * LAYERS,
         layer_recompute_bytes=60 + 10 * rank,
         layer_input_bytes=8 - rank % 2,
         reserved_peak=2600 + 150 * rank,
@@ -448,9 +467,10 @@ def test_world_reduced_readings_give_every_rank_one_plan_and_a_divergence_raises
     assert results[0]["world"]["peak"] == 2600 + 150 * (WORLD - 1)  # the hottest rank governs
     assert results[0]["world"]["layer_input_bytes"] == 7  # and the smallest checkpoint input
     assert results[0]["world"]["reserved_peak"] == 2600 + 150 * (WORLD - 1)
-    # The most memory outside any rank's allocator: every 4 fits the min-reduced budget, not this one.
+    # The most memory outside any rank's allocator: every 8 fits the budget without it, not this one.
     assert results[0]["world"]["non_torch_bytes"] == 30 * (WORLD - 1)
-    assert results[0]["plan"] == 3  # relaxed, not the full-checkpointing fallback
+    assert results[0]["world"]["layer_peaks"] == [2600 + 150 * (WORLD - 1)] * LAYERS
+    assert results[0]["plan"] == 4  # relaxed, not the full-checkpointing fallback
     # It names the field and the bypass that works, since an explicit every_n_layers is itself refused under auto.
     assert all(r["diverged"] and "every_n_layers" in r["diverged"] for r in results)
     assert all("gradient_checkpointing_plan: off" in r["diverged"] for r in results)
@@ -459,7 +479,7 @@ def test_world_reduced_readings_give_every_rank_one_plan_and_a_divergence_raises
 def _ratio_worker(rank: int, out_dir: str):
     # Rank 0 is the hottest; rank 1 allocates less but reserves the most per allocated byte (90 against 120).
     peak = 100 - 10 * rank
-    local = _memory(peak=peak, head_phase_peak=peak, backward_peak=peak, reserved_peak=100 + 20 * rank)
+    local = _memory(peak=peak, head_phase_peak=peak, layer_peaks=(peak,) * LAYERS, reserved_peak=100 + 20 * rank)
     world = step_memory_across_ranks(local)
     with open(os.path.join(out_dir, f"rank{rank}.json"), "w") as f:
         json.dump(
@@ -533,15 +553,15 @@ def _launch(tracker, output_dir: str, *, finish: bool, total_device_bytes: int =
     )
     _, flags = _drive(callback, "dense", tracker, output_dir, steps, finish=finish)
     every_n = callback.plan.every_n_layers
-    assert flags == [every_n != CHECKPOINTING_OFF and i % every_n == 0 for i in range(LAYERS)]  # it reached the layers
+    assert flags == [is_layer_checkpointed(i, every_n) for i in range(LAYERS)]  # it reached the layers
     return every_n
 
 
 def test_restarts_after_unfinished_runs_tighten_to_full_and_a_finished_run_lifts_the_floor(tmp_path):
     """The OOM-loop guard: each launch after an unfinished plan checkpoints at least one step more, down to full."""
     tracker, out = _LiveBytes(), str(tmp_path)
-    plans = [_launch(tracker, out, finish=False) for _ in range(7)]  # roomy: each measures off, then it crashes
-    assert plans == [CHECKPOINTING_OFF, 8, 4, 3, 2, 1, 1]
+    plans = [_launch(tracker, out, finish=False) for _ in range(9)]  # roomy: each measures off, then it crashes
+    assert plans == [CHECKPOINTING_OFF, 8, 4, 3, 2, -3, -8, 1, 1]
     assert _launch(tracker, out, finish=True) == 1
     assert json.loads((tmp_path / RUN_PLAN_FILE).read_text())["finished"]
     assert _launch(tracker, out, finish=False) == CHECKPOINTING_OFF
@@ -666,8 +686,8 @@ def test_run_context_refuses_what_the_config_and_trainer_rule_out(tmp_path):
     assert fingerprint["max_length"] == SEQ and fingerprint["num_layers"] == LAYERS
     assert fingerprint["model_type"] == "qwen3_moe" and fingerprint["total_device_bytes"] == 2**30
     refused = {
-        # packing: true over a corpus pre-processed unpacked trains padded rows of varying length.
-        "does not pack": build(sft(packing=True), packed_rows=False),
+        # A trainer that names no rows; unpacked SFT rows plan.
+        "does not pack": build(sft(packing=True), packed_rows=None),
         "generation": build(sft(packing=True), trainer_cls=_RolloutTrainer),
         "explicit": build(sft(packing=True, gradient_checkpointing_kwargs={"every_n_layers": 2})),
         "offload": build(sft(packing=True, gradient_checkpointing_kwargs={"offload": True})),
@@ -683,6 +703,7 @@ def test_run_context_refuses_what_the_config_and_trainer_rule_out(tmp_path):
     for word, context in refused.items():
         reasons = refusal_reasons(context)
         assert len(reasons) == 1 and word in reasons[0], (word, reasons)
+    assert refusal_reasons(build(sft(packing=True), packed_rows=False)) == []
 
 
 def _callback_worker(rank: int, out_dir: str, budget_case: str):
@@ -755,7 +776,9 @@ def test_the_callback_prices_the_backward_phase_at_its_own_pre_optimizer_mark(tm
     seq = SEQ // 4
     reading = _measured("dense", _LiveBytes(), seq=seq)[2]
     marked = predict_peak(reading, LAYERS, CHECKPOINTING_OFF)
-    unmarked = predict_peak(dataclasses.replace(reading, backward_peak=reading.peak), LAYERS, CHECKPOINTING_OFF)
+    unmarked = predict_peak(
+        dataclasses.replace(reading, layer_peaks=(reading.peak,) * LAYERS), LAYERS, CHECKPOINTING_OFF
+    )
     assert unmarked > 1.02 * marked
     tracker = _LiveBytes()
     callback = GradientCheckpointingPlanCallback(
@@ -763,6 +786,86 @@ def test_the_callback_prices_the_backward_phase_at_its_own_pre_optimizer_mark(tm
     )
     _drive(callback, "dense", tracker, str(tmp_path), 3, seq=seq)
     assert callback.plan.every_n_layers == CHECKPOINTING_OFF
+
+
+@pytest.mark.parametrize("case", ["frees a layer", "frees none", "all plain already"])
+def test_the_plan_takes_the_lean_moe_backward_state_only_where_it_frees_a_layer_from_recompute(tmp_path, case):
+    reading = _measured("dense", _LiveBytes())[2]
+    held = reading.layer_recompute_bytes - reading.layer_input_bytes
+    # The budget every-4 just fits on the full saved set; a third of a plain layer freed fits a lighter policy.
+    budget = 2**40 if case == "all plain already" else predict_peak(reading, LAYERS, 4)
+    saving = 16 if case == "frees none" else held // 3
+    lean_reading = dataclasses.replace(reading, layer_recompute_bytes=reading.layer_recompute_bytes - saving)
+    full_plan, lean_plan = (resolve_policy(step, LAYERS, budget)[0] for step in (reading, lean_reading))
+    policies = candidate_policies(LAYERS)
+    frees = case == "frees a layer"
+    assert (policies.index(lean_plan) < policies.index(full_plan)) == frees
+    tracker = _LiveBytes()
+    callback = GradientCheckpointingPlanCallback(
+        _CLEAN, total_device_bytes=int(budget / DENSE_BUDGET_FRACTION) + 1, reader=_reader(tracker)
+    )
+    with mock.patch.object(plan_callback.expert_ffn_sm120, "take_plain_layer_saving", lambda: saving):
+        _drive(callback, "dense", tracker, str(tmp_path), 3)
+    try:
+        assert callback.plan.every_n_layers == (lean_plan if frees else full_plan)
+        assert plan_callback.expert_ffn_sm120.lean_backward_enabled() == frees
+    finally:
+        plan_callback.expert_ffn_sm120.plan_lean_backward(False)
+
+
+def test_unpacked_rows_run_a_larger_micro_batch_fully_checkpointed_and_plan_again_from_it(tmp_path):
+    """Short rows relax to off under a budget the long rows do not fit: the first long step must not run on the short
+    rows' plan, and the plan after it is the one a launch measuring long rows resolves."""
+    short = SEQ // 4
+    reading = _measured("dense", _LiveBytes())[2]
+    target = (predict_peak(reading, LAYERS, 4) + predict_peak(reading, LAYERS, 8)) // 2
+    tracker = _LiveBytes()
+    callback = GradientCheckpointingPlanCallback(
+        dataclasses.replace(_CLEAN, packed_rows=False),
+        total_device_bytes=int(target / DENSE_BUDGET_FRACTION),
+        reader=_reader(tracker),
+    )
+    model, args, state = _enabled("dense"), _Args(str(tmp_path)), _State()
+    optimizer = _optimizer(model)
+    ran_checkpointed = []
+    plan_layers(model)[1].register_forward_pre_hook(
+        lambda layer, _: ran_checkpointed.append(layer.gradient_checkpointing)
+    )
+    callback.on_train_begin(args, state, None, model=model)
+    plans = []
+    for seq in (short, short, short, SEQ, SEQ, short):
+        callback.on_step_begin(args, state, None, model=model)
+        before_optimizer = functools.partial(callback.on_pre_optimizer_step, args, state, None)
+        _train_step(model, optimizer, tracker, before_optimizer, seed=state.global_step, seq=seq)
+        state.global_step += 1
+        callback.on_step_end(args, state, None, model=model)
+        plans.append(callback.plan.every_n_layers if callback.plan else None)
+    callback.on_train_end(args, state, None)
+    assert plans == [None, CHECKPOINTING_OFF, CHECKPOINTING_OFF, 4, 4, 4]
+    # Layer 1 is checkpointed only under full checkpointing: steps 1-2, then the first long step.
+    assert ran_checkpointed == [True, True, False, True, False, False]
+    assert len(model._forward_pre_hooks) == 0
+
+
+def _unpacked_world_worker(rank: int, out_dir: str, short_rank: int):
+    """Two ranks of unpacked rows under a roomy budget; ``short_rank`` measures rows shorter than the bound."""
+    torch.set_num_threads(2)
+    tracker = _LiveBytes()
+    context = dataclasses.replace(_CLEAN, packed_rows=False, micro_batch_token_bound=SEQ)
+    callback = GradientCheckpointingPlanCallback(context, total_device_bytes=2**40, reader=_reader(tracker))
+    seq = SEQ // 2 if rank == short_rank else SEQ
+    _, flags = _drive(callback, "dense", tracker, out_dir, 3, seq=seq)
+    with open(os.path.join(out_dir, f"rank{rank}.json"), "w") as f:
+        json.dump({"plan": callback.plan.every_n_layers, "flags": flags}, f)
+
+
+@pytest.mark.parametrize(("short_rank", "plan"), [(-1, CHECKPOINTING_OFF), (1, 1)], ids=["full_rows", "short_rank"])
+def test_a_world_of_unpacked_rows_relaxes_only_when_every_rank_measured_the_largest_micro_batch(
+    tmp_path, short_rank, plan
+):
+    run_gloo_ranks(_unpacked_world_worker, 2, str(tmp_path), short_rank)
+    results = [json.loads((tmp_path / f"rank{r}.json").read_text()) for r in range(2)]
+    assert results[0] == results[1] == {"plan": plan, "flags": [plan == 1] * LAYERS}
 
 
 def test_cuda_non_torch_bytes_are_the_device_bytes_the_allocator_does_not_reserve():
@@ -787,7 +890,7 @@ def _builder_worker(rank: int, out_dir: str, case: str):
         model,
         ParallelismConfig(),
         _PlainTrainer,
-        packed_rows=case != "unpacked",
+        packed_rows=None if case == "no_rows" else True,
         multimodal_rows=False,
     )
     outcome = {}
@@ -818,7 +921,7 @@ def _builder_worker(rank: int, out_dir: str, case: str):
         json.dump(outcome, f)
 
 
-@pytest.mark.parametrize("case", ["agreed", "mixed_memory", "mixed_model", "unpacked"])
+@pytest.mark.parametrize("case", ["agreed", "mixed_memory", "mixed_model", "no_rows"])
 def test_the_builder_agrees_one_plan_input_across_ranks_and_floors_on_an_unfinished_record(tmp_path, case):
     run_gloo_ranks(_builder_worker, 2, str(tmp_path), case)
     results = [json.loads((tmp_path / f"rank{rank}.json").read_text()) for rank in range(2)]
@@ -868,12 +971,26 @@ def test_the_script_hands_the_plan_the_rows_its_caller_names():
             args, "config", "model", context, packed_rows=True, multimodal_rows=True
         ) == ["plan"]
         assert build.call_args.kwargs == {"packed_rows": True, "multimodal_rows": True}
-        # A script that names no rows (every trainer but SFT) hands the plan unpacked text rows, which it refuses.
+        # A script that names no rows (every trainer but SFT) hands the plan none, which it refuses.
         configure_balancing_and_build_callbacks(args, "config", "model", context)
-        assert build.call_args.kwargs == {"packed_rows": False, "multimodal_rows": False}
+        assert build.call_args.kwargs == {"packed_rows": None, "multimodal_rows": False}
         args.gradient_checkpointing_plan = "off"
-        assert configure_balancing_and_build_callbacks(args, "config", "model", context) == []
+        config = SimpleNamespace(gradient_checkpointing=True)
+        assert configure_balancing_and_build_callbacks(args, config, "model", context) == []
         assert build.call_count == 2
+        # The env switch plans a run whose config checkpoints, and leaves one that does not alone.
+        with mock.patch.dict(os.environ, {"HALO_GRADIENT_CHECKPOINTING_PLAN": "1"}):
+            assert configure_balancing_and_build_callbacks(args, config, "model", context) == ["plan"]
+            # A run the plan refuses trains fully checkpointed under the switch, and raises under the config's auto.
+            build.side_effect = ValueError("refused")
+            assert configure_balancing_and_build_callbacks(args, config, "model", context) == []
+            args.gradient_checkpointing_plan = "auto"
+            with pytest.raises(ValueError, match="refused"):
+                configure_balancing_and_build_callbacks(args, config, "model", context)
+            args.gradient_checkpointing_plan = "off"
+            config.gradient_checkpointing = False
+            assert configure_balancing_and_build_callbacks(args, config, "model", context) == []
+            assert build.call_count == 5
 
 
 class _Stop(Exception):

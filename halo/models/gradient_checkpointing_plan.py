@@ -9,6 +9,7 @@ from typing import Any
 import torch
 from transformers.modeling_layers import GradientCheckpointingLayer
 
+from halo.env import env_float
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers
 from halo.models.introspection.unwrapping import base_transformers_model
 
@@ -25,13 +26,14 @@ PLAN_OFF_REMEDY = (
 
 @dataclass(frozen=True)
 class StepMemory:
-    """Bytes. ``head_phase_peak`` is the peak before the first backward recompute, ``backward_peak`` before the
-    optimizer step; ``layer_recompute_bytes`` is what one layer's recompute leaves allocated (its uncheckpointed saved
-    set) and ``non_torch_bytes`` the memory outside the allocator (CUDA context, DeepEP and NCCL buffers)."""
+    """Bytes. ``head_phase_peak`` is the peak of the forward and the head's backward, before the first recompute, and
+    ``layer_peaks[i]`` the peak from layer ``i``'s recompute to the next one's, the last to the optimizer step;
+    ``layer_recompute_bytes`` is what one layer's recompute leaves allocated (its uncheckpointed saved set) and
+    ``non_torch_bytes`` the memory outside the allocator (CUDA context, DeepEP and NCCL buffers)."""
 
     peak: int
     head_phase_peak: int
-    backward_peak: int
+    layer_peaks: tuple[int, ...]
     layer_recompute_bytes: int
     layer_input_bytes: int
     reserved_peak: int
@@ -50,10 +52,11 @@ class PlanContext:
     torch_compile: bool
     trains_on_generated_rollouts: bool
     auto_find_batch_size: bool
-    packed_rows: bool
+    packed_rows: bool | None
     multimodal_rows: bool
     ep_group_size: int
     looped_layers: bool
+    micro_batch_token_bound: int = 0
     fingerprint: dict[str, Any] = field(default_factory=dict)
 
 
@@ -93,10 +96,11 @@ def refusal_reasons(ctx: PlanContext) -> list[str]:
         reasons.append(
             "auto_find_batch_size answers an OOM by halving the batch mid-run, under a plan measured for the full one"
         )
-    if not ctx.packed_rows:
+    if ctx.packed_rows is None:
         reasons.append(
             "the collator does not pack the rows, so micro-batches vary in token count and the measured step need "
-            "not be the largest (SFT packs them under packing: true or from a corpus pre-processed packed)"
+            "not be the largest (SFT packs them under packing: true or from a corpus pre-processed packed, and holds a "
+            "plan of unpacked rows to the largest micro-batch measured)"
         )
     if ctx.multimodal_rows:
         reasons.append("multimodal rows: vision activations do not scale with the measured text shape")
@@ -117,41 +121,59 @@ def reject_unplannable_run(ctx: PlanContext) -> None:
         )
 
 
+def is_layer_checkpointed(index: int, every_n_layers: int) -> bool:
+    """Transformers' ``index % k == 0`` rule for ``k > 0`` and no layer for 0. A negative ``k`` checkpoints every layer
+    but each ``-k``-th, the policies between every second layer and all of them."""
+    if every_n_layers < 0:
+        return index % -every_n_layers != -every_n_layers - 1
+    return every_n_layers != CHECKPOINTING_OFF and index % every_n_layers == 0
+
+
 def checkpointed_layer_count(num_layers: int, every_n_layers: int) -> int:
-    """Under transformers' ``index % k == 0`` rule; 0 for off."""
-    if every_n_layers == CHECKPOINTING_OFF:
-        return 0
-    return -(-num_layers // every_n_layers)
+    return sum(is_layer_checkpointed(index, every_n_layers) for index in range(num_layers))
 
 
 def predict_peak(step: StepMemory, num_layers: int, every_n_layers: int) -> int:
-    """A layer that stops being checkpointed holds ``layer_recompute_bytes - layer_input_bytes`` more through the
-    forward and the backward, and with no layer checkpointed the backward loses its recompute; the optimizer phase,
-    after the activations are freed, is the same under every policy."""
-    checkpointed = checkpointed_layer_count(num_layers, every_n_layers)
-    extra = (num_layers - checkpointed) * (step.layer_recompute_bytes - step.layer_input_bytes)
-    head_phase = step.head_phase_peak + extra
-    backward = step.backward_peak + extra - (step.layer_recompute_bytes if checkpointed == 0 else 0)
-    return max(head_phase, backward, step.peak)
+    """A layer that stops being checkpointed holds ``layer_recompute_bytes - layer_input_bytes`` more from its forward
+    until the backward has passed it: through the head phase, and while a layer above it backpropagates. The backward
+    allocates each layer's gradients as it descends, so the lowest layers peak highest and hold the fewest plain
+    layers. The optimizer phase, after the activations are freed, is the same under every policy."""
+    held = step.layer_recompute_bytes - step.layer_input_bytes
+    plain_below, peak = 0, step.peak
+    for index in range(num_layers):
+        peak = max(peak, step.layer_peaks[index] + plain_below * held)
+        plain_below += not is_layer_checkpointed(index, every_n_layers)
+    return max(peak, step.head_phase_peak + plain_below * held)
 
 
 def candidate_policies(num_layers: int) -> list[int]:
     """From least to most recompute. Every step checkpoints more layers than the last, so a restart whose floor rises
     one step (:func:`recompute_floor_index`) always moves activations into recompute."""
     policies, checkpointed = [CHECKPOINTING_OFF], 0
-    for k in (8, 4, 3, 2):
+    for k in (8, 4, 3, 2, -3, -4, -8):
         count = checkpointed_layer_count(num_layers, k)
-        if k <= num_layers and count > checkpointed:
+        if abs(k) <= num_layers and count > checkpointed:
             policies.append(k)
             checkpointed = count
     return [*policies, 1]
 
 
+def plan_budget_fraction(ep_group_size: int) -> float:
+    """The device share a prediction may fill; ``HALO_GRADIENT_CHECKPOINTING_PLAN_BUDGET_FRACTION`` replaces it."""
+    default = EP_BUDGET_FRACTION if ep_group_size > 1 else DENSE_BUDGET_FRACTION
+    fraction = env_float("HALO_GRADIENT_CHECKPOINTING_PLAN_BUDGET_FRACTION", default)
+    if not 0.5 < fraction <= 0.95:
+        raise ValueError(
+            f"HALO_GRADIENT_CHECKPOINTING_PLAN_BUDGET_FRACTION={fraction} is outside (0.5, 0.95]: the plan predicts "
+            f"allocated bytes, and the device must also hold what the prediction misses. Unset it for {default}."
+        )
+    return fraction
+
+
 def plan_budget_bytes(step: StepMemory, total_device_bytes: int, ep_group_size: int) -> int:
     """The budget fraction net of the memory outside the allocator, scaled by the measured allocated-to-reserved ratio,
     since the device holds what the allocator reserves, fragmentation included."""
-    fraction = EP_BUDGET_FRACTION if ep_group_size > 1 else DENSE_BUDGET_FRACTION
-    device_share = int(total_device_bytes * fraction) - step.non_torch_bytes
+    device_share = int(total_device_bytes * plan_budget_fraction(ep_group_size)) - step.non_torch_bytes
     return device_share * step.peak // max(step.reserved_peak, step.peak)
 
 
@@ -205,5 +227,5 @@ def apply_checkpointing_policy(model: torch.nn.Module, every_n_layers: int) -> i
             f"{type(model).__name__} has no text decoder GradientCheckpointingLayer to set a policy on."
         )
     for index, layer in enumerate(layers):
-        layer.gradient_checkpointing = every_n_layers != CHECKPOINTING_OFF and index % every_n_layers == 0
+        layer.gradient_checkpointing = is_layer_checkpointed(index, every_n_layers)
     return sum(layer.gradient_checkpointing for layer in layers)

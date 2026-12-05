@@ -2,18 +2,23 @@
 """The SM120 grouped GEMM against an fp32 per-group reference: forward, input and weight gradients, the bias epilogue
 and its gradient, an empty group, ragged groups past a tile, and the dispatch that serves it from ``grouped_mm``."""
 
-import pytest
+import sys
+from unittest import mock
+
 import torch
 import torch.nn.functional as F
 
 from halo.kernels import grouped_mm as dispatch
 from halo.kernels.grouped_mm import grouped_mm, grouped_mm_with_bias, runs_sm120_kernel
-from halo.kernels.grouped_mm_sm120 import grouped_bias_grad, grouped_rows_mm, grouped_weight_grad
-
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12,
-    reason="the SM120 grouped GEMM runs on compute capability 12.x only",
+from halo.kernels.grouped_mm_sm120 import (
+    BIAS_GRAD_CHUNK,
+    BIAS_GRAD_CHUNKED_ROWS,
+    grouped_bias_grad,
+    grouped_rows_mm,
+    grouped_weight_grad,
 )
+from tests.common.harness import gpu_test_main, record_check
+from tests.common.rank_log import log
 
 # bf16 against fp32 over K = 2880 (gpt-oss-20b's expert width): the dispatch path's own error, a few ULP of the output.
 REL_TOL = 4e-3
@@ -39,8 +44,7 @@ def _rel(got, want):
     return ((got.float() - want).norm() / want.norm()).item()
 
 
-@pytest.fixture
-def operands():
+def _operands():
     torch.manual_seed(0)
     rows = sum(GROUP_ROWS)
     a = torch.randn(rows, K, device="cuda", dtype=torch.bfloat16)
@@ -50,8 +54,8 @@ def operands():
     return a, b, grad, bias
 
 
-def test_forward_and_input_gradient_match_the_per_group_product(operands):
-    a, b, grad, _ = operands
+def test_forward_and_input_gradient_match_the_per_group_product():
+    a, b, grad, _ = _operands()
     want = torch.cat(_per_group(lambda g, s, e: a[s:e].float() @ b[g].float()))
     want_dx = torch.cat(_per_group(lambda g, s, e: grad[s:e].float() @ b[g].float().T))
     assert _rel(grouped_rows_mm(a, b, _offs()), want) < REL_TOL
@@ -59,16 +63,16 @@ def test_forward_and_input_gradient_match_the_per_group_product(operands):
     assert _rel(grouped_rows_mm(grad, b.transpose(-2, -1), _offs()), want_dx) < REL_TOL
 
 
-def test_weight_gradient_matches_and_an_empty_group_gets_zero(operands):
-    a, _, grad, _ = operands
+def test_weight_gradient_matches_and_an_empty_group_gets_zero():
+    a, _, grad, _ = _operands()
     want = torch.stack(_per_group(lambda g, s, e: a[s:e].float().T @ grad[s:e].float()))
     got = grouped_weight_grad(a, grad, _offs())
     assert _rel(got, want) < REL_TOL
     assert torch.count_nonzero(got[0]) == 0
 
 
-def test_the_bias_epilogue_and_its_gradient(operands):
-    a, b, grad, bias = operands
+def test_the_bias_epilogue_and_its_gradient():
+    a, b, grad, bias = _operands()
     want = torch.cat(_per_group(lambda g, s, e: a[s:e].float() @ b[g].float() + bias[g].float()))
     assert _rel(grouped_rows_mm(a, b, _offs(), bias=bias), want) < REL_TOL
     want_bias = torch.stack(_per_group(lambda g, s, e: grad[s:e].float().sum(0)))
@@ -76,9 +80,24 @@ def test_the_bias_epilogue_and_its_gradient(operands):
     assert torch.allclose(got_bias, want_bias, rtol=1e-4, atol=1e-2)
 
 
-def test_autograd_through_the_bias_function_matches_an_fp32_reference(operands):
+def test_bias_gradient_summed_in_row_tiles_matches_the_per_group_sum():
+    """Past ``BIAS_GRAD_CHUNKED_ROWS`` rows: an empty group, groups under, on and one past a tile, and one group
+    holding most of the rows over several tiles, at a width off the column tile."""
+    torch.manual_seed(0)
+    group_rows = (0, 3, 5 * BIAS_GRAD_CHUNK + 77, BIAS_GRAD_CHUNK + 1, BIAS_GRAD_CHUNK, 700, 1, BIAS_GRAD_CHUNKED_ROWS)
+    ends = torch.tensor(group_rows, device="cuda").cumsum(0)
+    grad = torch.randn(sum(group_rows), 300, device="cuda", dtype=torch.bfloat16)
+    want = torch.stack(
+        [grad[end - rows : end].double().sum(0) for rows, end in zip(group_rows, ends.tolist(), strict=True)]
+    )
+    got = grouped_bias_grad(grad, ends.to(torch.int32), torch.float32)
+    assert torch.allclose(got.double(), want, rtol=1e-5, atol=1e-3)
+    assert torch.count_nonzero(got[0]) == 0
+
+
+def test_autograd_through_the_bias_function_matches_an_fp32_reference():
     """Output and all three gradients, against fp32 autograd over the per-group products."""
-    a0, b0, grad, bias0 = operands
+    a0, b0, grad, bias0 = _operands()
     a, b, bias = (t.clone().requires_grad_() for t in (a0, b0, bias0))
     grouped_mm_with_bias(a, b, bias, offs=_offs()).backward(grad)
     ra, rb, rbias = (t.float().requires_grad_() for t in (a0, b0, bias0))
@@ -89,20 +108,53 @@ def test_autograd_through_the_bias_function_matches_an_fp32_reference(operands):
         assert _rel(got, ref) < REL_TOL
 
 
-def test_grouped_mm_dispatches_bf16_to_the_kernel_and_the_rest_to_torch(operands, monkeypatch):
-    a, b, grad, _ = operands
+def test_grouped_mm_dispatches_bf16_to_the_kernel_and_the_rest_to_torch():
+    a, b, grad, _ = _operands()
     assert runs_sm120_kernel(a, b, _offs())
     assert not runs_sm120_kernel(a.float(), b.float(), _offs())
     assert not runs_sm120_kernel(a, b, None)
-    calls = []
-    monkeypatch.setattr(
-        dispatch.F, "grouped_mm", lambda *args, **kwargs: calls.append(args) or F.grouped_mm(*args, **kwargs)
-    )
     a = a.clone().requires_grad_()
     b = b.clone().requires_grad_()
-    grouped_mm(a, b, offs=_offs()).backward(grad)
-    assert calls == []  # forward, input and weight gradients all on the kernel
+    with mock.patch.object(dispatch.F, "grouped_mm", wraps=F.grouped_mm) as stock:
+        grouped_mm(a, b, offs=_offs()).backward(grad)
+    assert not stock.called  # forward, input and weight gradients all on the kernel
+
+
+@gpu_test_main(exact_world_size=1, prefix="grouped_mm_sm120", partial_state=False)
+def run(ctx) -> dict:
+    log(f"SM120 grouped GEMM tests on {torch.cuda.get_device_name()}")
+    checks: dict[str, bool] = {}
+    record_check(
+        checks,
+        "forward_and_input_gradient_match_the_per_group_product",
+        test_forward_and_input_gradient_match_the_per_group_product,
+    )
+    record_check(
+        checks,
+        "weight_gradient_matches_and_an_empty_group_gets_zero",
+        test_weight_gradient_matches_and_an_empty_group_gets_zero,
+    )
+    record_check(checks, "the_bias_epilogue_and_its_gradient", test_the_bias_epilogue_and_its_gradient)
+    record_check(
+        checks,
+        "bias_gradient_summed_in_row_tiles_matches_the_per_group_sum",
+        test_bias_gradient_summed_in_row_tiles_matches_the_per_group_sum,
+    )
+    record_check(
+        checks,
+        "autograd_through_the_bias_function_matches_an_fp32_reference",
+        test_autograd_through_the_bias_function_matches_an_fp32_reference,
+    )
+    record_check(
+        checks,
+        "grouped_mm_dispatches_bf16_to_the_kernel_and_the_rest_to_torch",
+        test_grouped_mm_dispatches_bf16_to_the_kernel_and_the_rest_to_torch,
+    )
+    return {"checks": checks}
 
 
 if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-v"]))
+    if torch.cuda.get_device_capability()[0] != 12:
+        log("SKIP: the SM120 grouped GEMM runs on compute capability 12.x only")
+        sys.exit(0)
+    run()

@@ -29,7 +29,7 @@ from halo.distributed.parallelism_config import ParallelismConfig
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
 from halo.entrypoints.data_setup import carry_image_refusal_above_adapters, reject_pp_media_placeholder_rows
 from halo.entrypoints.run_setup import configure_training_run, install_log_tee, prepare_distributed_resume
-from halo.env import nccl_timeout
+from halo.env import env_flag, nccl_timeout
 from halo.log import configure_training_logging
 from halo.model_loading.parallel.peft_setup import split_expert_lora_targets
 from halo.models.attention.selection import effective_attn_implementation, enable_flash_attention_deterministic
@@ -213,12 +213,13 @@ def configure_balancing_and_build_callbacks(
     *,
     generate_callback=None,
     max_seq_len: int | None = None,
-    packed_rows: bool = False,
+    packed_rows: bool | None = None,
     multimodal_rows: bool = False,
     teacher_is_student_checkpoint: bool = False,
 ) -> list:
     """COLLECTIVE. Configure MoE balancing for ``context.trainer_cls``'s loss and weight-sync capabilities, then build
-    the callback roster, the checkpointing plan last. ``packed_rows`` and ``multimodal_rows`` describe the collator.
+    the callback roster, the checkpointing plan last. ``packed_rows`` and ``multimodal_rows`` describe the collator
+    (``packed_rows`` None: the trainer names no rows).
     ``teacher_is_student_checkpoint`` warns on a resolved bias update, ``auto`` included."""
     balancing_mode = configure_moe_balancing(
         args,
@@ -238,17 +239,25 @@ def configure_balancing_and_build_callbacks(
         generate_callback=generate_callback,
         max_seq_len=max_seq_len,
     )
-    if args.gradient_checkpointing_plan == "auto":
-        callbacks.append(
-            build_gradient_checkpointing_plan_callback(
-                training_config,
-                model,
-                context.parallelism_config,
-                context.trainer_cls,
-                packed_rows=packed_rows,
-                multimodal_rows=multimodal_rows,
+    # The env switch plans every run that checkpoints and can take a plan; the config's ``auto`` raises on a refusal.
+    env_plan = env_flag("HALO_GRADIENT_CHECKPOINTING_PLAN") and training_config.gradient_checkpointing
+    if args.gradient_checkpointing_plan == "auto" or env_plan:
+        try:
+            callbacks.append(
+                build_gradient_checkpointing_plan_callback(
+                    training_config,
+                    model,
+                    context.parallelism_config,
+                    context.trainer_cls,
+                    packed_rows=packed_rows,
+                    multimodal_rows=multimodal_rows,
+                )
             )
-        )
+        except ValueError as refusal:
+            if args.gradient_checkpointing_plan == "auto":
+                raise
+            if is_global_main_process():
+                logger.warning(f"HALO_GRADIENT_CHECKPOINTING_PLAN: the run stays fully checkpointed. {refusal}")
     return callbacks
 
 
