@@ -16,6 +16,7 @@ from halo.optimizers.muon import build_muon_optimizer
 from tests.common.adamw_bf16_reference import PerParameterAdamWBF16
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.optimizer_state import assert_optimizer_state_bit_exact
+from tests.gpu.optimizers import test_adamw_bf16_fused as fused_launch
 
 
 class FFNBlock(nn.Module):
@@ -716,6 +717,20 @@ def test_one_byte_moments_train_as_bf16_moments_and_keep_the_block_skip_exact():
     print(f"  PASSED: 8-bit over bf16 moments, loss of steps 61..80 x{ratio:.4f}; block skip bit-identical")
 
 
+def test_fused_launch_matches_per_parameter_launches():
+    """On one GPU, at the launch width its capability takes (256 on sm_100/103/120): the kernel, a stepped and a
+    resumed optimizer, the skip flag, and the 399 shards of Qwen3-8B at 64 ranks."""
+    fused_launch.test_fused_kernel_matches_per_parameter_kernel()
+    fused_launch.test_step_matches_per_parameter_optimizer()
+    fused_launch.test_resumed_state_matches()
+    fused_launch.test_device_skip_is_exact()
+    metrics: dict = {}
+    shards = fused_launch._fsdp_shards(64, 36, embeddings=True)
+    found = fused_launch._scale_mismatches("qwen3_8b_fsdp64", shards, metrics)
+    assert not found, found[:20]
+    print(f"  PASSED: fused launch bit-identical to per-parameter launches; {metrics}")
+
+
 @gpu_test_main(exact_world_size=1, prefix="adamw_bf16", partial_state=False)
 def run(ctx) -> dict:
     print(f"CUDA device:     {torch.cuda.get_device_name(ctx.device)}")
@@ -757,6 +772,9 @@ def run(ctx) -> dict:
         checks,
         "blocks_are_not_skipped_where_a_zero_gradient_moves_them",
         test_blocks_are_not_skipped_where_a_zero_gradient_moves_them,
+    )
+    record_check(
+        checks, "fused_launch_matches_per_parameter_launches", test_fused_launch_matches_per_parameter_launches
     )
     return {"checks": checks}
 
