@@ -9,7 +9,6 @@ import torch.distributed as dist
 from torch.distributed import distributed_c10d as c10d
 
 from halo.env import nccl_timeout
-from halo.hardware import is_consumer_blackwell_gpu
 from halo.runtime.filesystem import resolve_shared_filesystem_consensus
 from halo.runtime.ranks import (
     get_local_rank,
@@ -57,17 +56,6 @@ def _apply_default_pg_timeout(timeout: datetime.timedelta) -> None:
             c10d._set_pg_timeout(timeout)
         except Exception:
             logger.warning("Could not extend the world group's NCCL timeout (non-fatal)", exc_info=True)
-
-
-def _ensure_consumer_blackwell_nccl_p2p() -> None:
-    """On SM12x (RTX PRO 6000, no NVLink) let NCCL use PCIe P2P wherever the driver allows it. The image's
-    ``NCCL_P2P_LEVEL=NVL`` then forbids P2P outright and every ring hop goes through host memory, halving all-gather
-    and reduce-scatter bandwidth. Any other launcher-set level, and a set ``NCCL_P2P_READ_ENABLE``, win."""
-    if not is_consumer_blackwell_gpu():
-        return
-    if os.environ.get("NCCL_P2P_LEVEL", "NVL") == "NVL":
-        os.environ["NCCL_P2P_LEVEL"] = "SYS"
-    os.environ.setdefault("NCCL_P2P_READ_ENABLE", "1")
 
 
 def _require_rendezvous_env() -> None:
@@ -125,7 +113,6 @@ def init_distributed(backend: str = "nccl") -> bool:
             )
         local_rank = get_local_rank()
         torch.cuda.set_device(local_rank)
-        _ensure_consumer_blackwell_nccl_p2p()
         kwargs["device_id"] = torch.device("cuda", local_rank)
 
     dist.init_process_group(**kwargs)
