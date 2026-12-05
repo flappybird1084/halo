@@ -10,6 +10,7 @@ from torch.distributed import distributed_c10d as c10d
 
 from halo.env import nccl_timeout
 from halo.runtime.filesystem import resolve_shared_filesystem_consensus
+from halo.runtime.nccl_p2p import ensure_consumer_blackwell_nccl_p2p
 from halo.runtime.ranks import (
     get_local_rank,
     has_process_group,
@@ -113,6 +114,7 @@ def init_distributed(backend: str = "nccl") -> bool:
             )
         local_rank = get_local_rank()
         torch.cuda.set_device(local_rank)
+        ensure_consumer_blackwell_nccl_p2p()
         kwargs["device_id"] = torch.device("cuda", local_rank)
 
     dist.init_process_group(**kwargs)
