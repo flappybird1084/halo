@@ -139,6 +139,10 @@ forwarding answers with the head module, whose `__call__` the adapter's tuner by
 classification head (no `lm_head`), a `modules_to_save` copy or a second embedding table (Gemma 4's per-layer
 inputs) is untied and does.
 
+Under `HALO_SPARSE_EMBEDDING_COMM` (on by default on SM12x) a trainable, untied text input embedding on a 1-D mesh is a
+group of its own whose collectives move only the rows the step looks up (`halo/distributed/sparse_embedding_comm.py`,
+[Configuration](../reference/configuration-reference.md#environment-variables)).
+
 On a composite the embedding and root groups also hold what only an image row reaches, so a rank whose batch has no image would enter their reduce-scatter with a shorter list than its peers'. Before reducing, those groups agree across their process groups which parameters any rank holds a gradient for and zero-fill the rest (`_agree_unsharded_grad_presence`); what no rank reached keeps `grad is None`, so a text-only run never writes its tower. That costs one small all-reduce per group and backward, two under HSDP. Mixed image and text rows therefore train under `torchrun` without `freeze_vision_tower`.
 
 Two setups cannot pair those reduces. In them, a rank whose training forward holds no image raises at a data-parallel size above 1, where the step would otherwise hang until the collective timeout (`_refuse_a_batch_holding_no_image`, `halo/entrypoints/data_setup.py`):

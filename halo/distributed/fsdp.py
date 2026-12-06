@@ -25,6 +25,7 @@ from transformers.modeling_utils import PreTrainedModel
 
 from halo.distributed.fp8_weight_allgather import MXFP8WeightAllGather, fp8_weight_all_gather_enabled
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
+from halo.distributed.sparse_embedding_comm import install_sparse_embedding_comm, sparse_embedding_comm_enabled
 from halo.models.introspection.loops import module_calls
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import (
@@ -177,6 +178,26 @@ def _uniform_dtype_split(layer: nn.Module, left_out: "IdentityParamSet") -> list
     own = own_dtype(layer)
     candidates = [own] if own is not None else sorted(dtypes, key=str)
     return min((split_below(layer, dtype) for dtype in candidates), key=len)
+
+
+def _find_sparse_embedding(
+    model: nn.Module, embed_backbone: nn.Module, dp_mesh: DeviceMesh, left_out: "IdentityParamSet"
+) -> nn.Embedding | None:
+    """The trainable, untied text embedding to shard as its own group with used-row collectives, or None when they are
+    off or do not apply (a 2-D mesh, a multimodal composite, a frozen, tied, ignored or tensor-parallel weight)."""
+    if not sparse_embedding_comm_enabled() or dp_mesh.ndim != 1 or dp_mesh.size() == 1:
+        return None
+    if config_declares_multimodality(getattr(model, "config", None)) or not isinstance(
+        embed_backbone, PreTrainedModel
+    ):
+        return None
+    embedding = embed_backbone.get_input_embeddings()
+    if not isinstance(embedding, nn.Embedding):
+        return None
+    weight = embedding.weight
+    if not weight.requires_grad or weight in left_out or isinstance(weight, DTensor):
+        return None
+    return embedding
 
 
 def _unshard_with_layer(layer: nn.Module, split: list[nn.Module]) -> None:
@@ -397,6 +418,13 @@ def apply_fsdp2_per_layer(
                 if splits[index]:
                     _unshard_with_layer(layers[index], splits[index])
             sharded += 1 + sum(len(splits[index]) for index in unit)
+        embedding = _find_sparse_embedding(model, embed_backbone, dp_mesh, _left_out((embed_backbone,), root_reserved))
+        if embedding is not None:
+            _shard(embedding, reserved=root_reserved)
+            install_sparse_embedding_comm(embedding, dp_mesh.get_group())
+            sharded += 1
+            if is_global_main_process():
+                logger.info("    - Input embedding: own shard group, gathering and reducing only the rows a step uses")
         _shard(embed_backbone, reserved=root_reserved)
         sharded += 1
         if split_off and is_global_main_process():
