@@ -9,6 +9,7 @@ import torch.nn as nn
 from torch.distributed.checkpoint.state_dict import _init_optim_state
 
 from halo.kernels.lowp.quantization import cached_fake_quant
+from halo.optimizers import adamw_bf16
 from halo.optimizers.adamw_bf16 import AdamWBF16
 from halo.optimizers.compact_moments import decode_first_moment, decode_second_moment
 from halo.optimizers.flash_adamw import build_flash_adamw_optimizer
@@ -731,6 +732,45 @@ def test_fused_launch_matches_per_parameter_launches():
     print(f"  PASSED: fused launch bit-identical to per-parameter launches; {metrics}")
 
 
+def _capped_run(max_registers: int, moment_bits: int) -> list[torch.Tensor]:
+    """Bits after three clipped steps of odd-sized tensors, the launch's register cap pinned to ``max_registers``."""
+    adamw_bf16._max_registers.cache_clear()
+    saved = dict(adamw_bf16._ADAM_MAX_REGISTERS_BY_MAJOR)
+    adamw_bf16._ADAM_MAX_REGISTERS_BY_MAJOR.clear()
+    adamw_bf16._ADAM_MAX_REGISTERS_BY_MAJOR[torch.cuda.get_device_capability()[0]] = max_registers
+    try:
+        torch.manual_seed(0)
+        shapes = [(1,), (1023,), (1025, 3), (17, 4099), (300, 2880)]
+        params = [nn.Parameter((torch.randn(shape) * 0.02).bfloat16().cuda()) for shape in shapes]
+        named = [(f"p{i}", p) for i, p in enumerate(params)]
+        optimizer = AdamWBF16(named, lr=1e-3, weight_decay=0.1, moment_bits=moment_bits)
+        for _ in range(3):
+            for p in params:
+                p.grad = (torch.randn(p.shape) * 1e-3).bfloat16().cuda()
+            optimizer.defer_grad_scale(torch.tensor(0.7, device="cuda"))
+            optimizer.step()
+        state = [optimizer.state[p][key] for p in params for key in ("exp_avg", "exp_avg_sq")]
+        return [t.detach().clone() for t in (*params, *state)]
+    finally:
+        adamw_bf16._ADAM_MAX_REGISTERS_BY_MAJOR.clear()
+        adamw_bf16._ADAM_MAX_REGISTERS_BY_MAJOR.update(saved)
+        adamw_bf16._max_registers.cache_clear()
+
+
+def test_register_cap_keeps_the_bits():
+    """The per-capability register cap (40 on SM12x) changes only the launch: the default cap's bits, 16-bit and
+    one-byte moments."""
+    for bits in (16, 8):
+        want = _capped_run(adamw_bf16._ADAM_MAX_REGISTERS, bits)
+        for cap in (40, 64):
+            got = _capped_run(cap, bits)
+            assert all(torch.equal(g.view(torch.uint8), w.view(torch.uint8)) for g, w in zip(got, want, strict=True)), (
+                bits,
+                cap,
+            )
+    print("  PASSED: register caps 40 and 64 step bit for bit as 32")
+
+
 @gpu_test_main(exact_world_size=1, prefix="adamw_bf16", partial_state=False)
 def run(ctx) -> dict:
     print(f"CUDA device:     {torch.cuda.get_device_name(ctx.device)}")
@@ -776,6 +816,7 @@ def run(ctx) -> dict:
     record_check(
         checks, "fused_launch_matches_per_parameter_launches", test_fused_launch_matches_per_parameter_launches
     )
+    record_check(checks, "register_cap_keeps_the_bits", test_register_cap_keeps_the_bits)
     return {"checks": checks}
 
 

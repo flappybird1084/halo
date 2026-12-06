@@ -79,6 +79,9 @@ _BLOCKS_PER_PROGRAM = 16
 # 64K registers over 2,048 threads, a lone tensor's launch's count. Uncapped, the per-tensor scalars a program holds
 # across its blocks take 48, and an SM fits 5 programs instead of 8.
 _ADAM_MAX_REGISTERS = 32
+# Per compute-capability major, where another cap measured faster. SM12x (RTX PRO 6000): 40 steps 7.7B parameters in
+# 68.8 ms against 73.1 ms at 32 (1,458 GB/s, a plain copy's 1,462), bit for bit; 64 is no faster.
+_ADAM_MAX_REGISTERS_BY_MAJOR = {12: 40}
 # Triton's launcher specializes an integer argument as divisible when it is a multiple of this, and a pointer
 # argument when its address is.
 _DIVISIBILITY = tl.constexpr(16)
@@ -364,9 +367,14 @@ def _launch_fused(
         BLOCKS_PER_PROGRAM=_BLOCKS_PER_PROGRAM,
         BLOCK_SIZE=SR_BLOCK_SIZE,
         num_warps=_ADAM_NUM_WARPS,
-        maxnreg=_ADAM_MAX_REGISTERS,
+        maxnreg=_max_registers(p.device),
         **_specialization(update.divisible for update in updates),
     )
+
+
+@functools.cache
+def _max_registers(device: torch.device) -> int:
+    return _ADAM_MAX_REGISTERS_BY_MAJOR.get(torch.cuda.get_device_capability(device)[0], _ADAM_MAX_REGISTERS)
 
 
 @functools.cache
