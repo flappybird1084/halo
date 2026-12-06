@@ -764,10 +764,8 @@ def test_register_cap_keeps_the_bits():
         want = _capped_run(adamw_bf16._ADAM_MAX_REGISTERS, bits)
         for cap in (40, 64):
             got = _capped_run(cap, bits)
-            assert all(torch.equal(g.view(torch.uint8), w.view(torch.uint8)) for g, w in zip(got, want, strict=True)), (
-                bits,
-                cap,
-            )
+            same = [torch.equal(g.view(torch.uint8), w.view(torch.uint8)) for g, w in zip(got, want, strict=True)]
+            assert all(same), (bits, cap, same)
     print("  PASSED: register caps 40 and 64 step bit for bit as 32")
 
 
