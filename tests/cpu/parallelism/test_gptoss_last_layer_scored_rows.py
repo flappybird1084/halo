@@ -111,5 +111,83 @@ def test_the_env_switch_and_other_families_score_every_position(model_and_batch,
     assert last._scored_rows is None
 
 
+def _assert_grads_close(grads, want_grads):
+    for grad, want in zip(grads, want_grads, strict=True):
+        torch.testing.assert_close(grad, want, rtol=TOL, atol=TOL * want.abs().max().item())
+
+
+def _single_labelled(labels):
+    one = torch.full_like(labels, -100)
+    one[0, 15] = labels[0, 15]
+    return one
+
+
+def _two_labelled_tokens(labels):
+    """A two-token row whose second token is labelled: only position 0 is scored."""
+    short = labels[:, :2].clone()
+    short[:, 1] = 9
+    return short
+
+
+def _packed(labels):
+    """Two documents per row, each first position unlabelled as the packing collators mark it."""
+    packed = labels.clone()
+    packed[:, :11] = 7
+    packed[:, [0, 12]] = -100
+    return packed
+
+
+@pytest.mark.parametrize(
+    "relabel",
+    [_single_labelled, _packed, _two_labelled_tokens, lambda labels: labels[:1]],
+    ids=["one-labelled-token", "packed-documents", "two-tokens", "batch-one"],
+)
+def test_edge_label_layouts_match_the_full_forward(model_and_batch, relabel):
+    model, input_ids, labels = model_and_batch
+    labels = relabel(labels)
+    input_ids = input_ids[: labels.shape[0], : labels.shape[1]]
+    want_loss, want_grads, _ = _loss_grads_and_last_output(model, input_ids, labels, scored=False)
+    loss, grads, _ = _loss_grads_and_last_output(model, input_ids, labels, scored=True)
+    torch.testing.assert_close(loss, want_loss, rtol=TOL, atol=0)
+    _assert_grads_close(grads, want_grads)
+
+
+def test_gradient_accumulation_with_a_new_mask_per_micro_batch(model_and_batch):
+    """Each micro-batch's forward and backward read its own mask: the second must not run under the first's."""
+    model, input_ids, labels = model_and_batch
+    second = labels.clone()
+    second[:, 11:16] = -100
+    second[0, 3:6] = input_ids[0, 3:6]
+    last = named_ep_layers(model)[-1][1]
+
+    def accumulate(scored):
+        model.zero_grad()
+        for micro in (labels, second):
+            last.score_rows(micro if scored else None)
+            model(input_ids=input_ids, labels=micro).loss.backward()
+        return [param.grad.clone() for param in model.parameters()]
+
+    _assert_grads_close(accumulate(scored=True), accumulate(scored=False))
+
+
+@pytest.mark.parametrize("use_reentrant", [True, False])
+def test_a_checkpointed_last_layer_recomputes_under_the_same_mask(model_and_batch, use_reentrant):
+    model, input_ids, labels = model_and_batch
+    want_loss, want_grads, _ = _loss_grads_and_last_output(model, input_ids, labels, scored=False)
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": use_reentrant})
+    loss, grads, _ = _loss_grads_and_last_output(model, input_ids, labels, scored=True)
+    torch.testing.assert_close(loss, want_loss, rtol=TOL, atol=0)
+    _assert_grads_close(grads, want_grads)
+
+
+def test_no_labelled_position_keeps_every_position(model_and_batch):
+    model, _, labels = model_and_batch
+    last = named_ep_layers(model)[-1][1]
+    last.score_rows(torch.full_like(labels, -100))
+    assert last._scored_rows is None
+    last.score_rows(labels[:, :1])  # one position, whose next token lies past the row
+    assert last._scored_rows is None
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
