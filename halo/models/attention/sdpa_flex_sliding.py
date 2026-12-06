@@ -12,7 +12,7 @@ from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, sdpa_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.env import env_flag
-from halo.hardware import is_blackwell_gpu
+from halo.hardware import is_blackwell_gpu, is_consumer_blackwell_gpu
 from halo.kernels.fp32_matmul import bmm_fp32, to_autocast_dtype
 from halo.log import warn_once
 from halo.models.attention.gpt_oss_sinks import RESOLVED_SINKS_RESET_ATTR, uses_gpt_oss_sinks
@@ -55,6 +55,8 @@ _TUNED_HEAD_DIM = 256
 # and outputs and gradients are bitwise the default's. SM120 has Inductor's same 128x64 default.
 _HEAD_DIM_64_KERNEL_OPTIONS = {"fwd_BLOCK_M": 64, "fwd_BLOCK_N": 64}
 _HEAD_DIM_64_CAPABILITY_MAJORS = (8, 12)
+
+SM12X_FLEX_MAX_HEAD_DIM = 128
 
 # FlexAttention's block-sparsity tile.
 _TILE = 128
@@ -371,7 +373,9 @@ def _varlen_causal_attention(
 
 
 def _flex_widths(head_dim: int, v_head_dim: int) -> bool:
-    return min(head_dim, v_head_dim) >= FLEX_MIN_HEAD_DIM and head_dim <= FLASH_MAX_HEAD_DIM
+    # SM12x's 99 KiB of shared memory holds no FlexAttention tile past head_dim 128, so wider heads keep SDPA there.
+    widest = SM12X_FLEX_MAX_HEAD_DIM if is_consumer_blackwell_gpu() else FLASH_MAX_HEAD_DIM
+    return min(head_dim, v_head_dim) >= FLEX_MIN_HEAD_DIM and head_dim <= widest
 
 
 def _flex_runs(call: AttentionCall) -> bool:
