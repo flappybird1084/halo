@@ -177,6 +177,10 @@ modes shard gradients and optimizer states across the DP ranks.
 - `false` (default), the ZeRO-2 analog (SHARD_GRAD_OP): parameters stay gathered after the forward, so the backward skips a re-gather. It runs faster at a higher peak memory.
 - `true`, the ZeRO-3 analog (FULL_SHARD): parameters reshard after the forward and re-gather in the backward. It lowers peak memory for one extra all-gather per layer, and each decoder layer is its own [shard group](#shard-groups).
 
+Under ZeRO-2 on a 1-D mesh, `HALO_DELTA_WEIGHT_ALLGATHER` (on by default on SM12x) keeps each decoder unit's and the
+root's gathered buffer across the reshard, so the next all-gather sends only the elements that changed since
+(`halo/distributed/delta_weight_allgather.py`, [Configuration](../reference/configuration-reference.md#environment-variables)).
+
 Set it with `--fsdp_reshard_after_forward`. It is allowed only where the backward re-gather is a plain
 all-gather: pure DP, CP, TP at `data_parallel_size==1`, and an `ep_group_size==1` MoE (its no-op
 EP issues no collectives, so the re-gather races nothing).

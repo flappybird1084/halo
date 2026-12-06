@@ -9,6 +9,7 @@ from halo.checkpoint.writing import (
     validate_checkpoint_write_threads,
     validate_checkpoint_writers_per_node,
 )
+from halo.distributed.delta_weight_allgather import DELTA_WEIGHT_ALLGATHER_ENV, delta_weight_all_gather_enabled
 from halo.distributed.expert_parallel.deepep.capacity import GIN_MAX_TOKENS_PER_RANK
 from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_GPU_TIMEOUT_S,
@@ -60,6 +61,7 @@ def rank_uniform_settings() -> dict[str, object]:
         FLASH_ATTENTION_DETERMINISTIC_ENV: flash_attention_deterministic(),
         "HALO_FLEX_SLIDING": flex_sliding_enabled(),
         FP8_WEIGHT_ALLGATHER_ENV: fp8_weight_all_gather_enabled(),
+        DELTA_WEIGHT_ALLGATHER_ENV: delta_weight_all_gather_enabled(),
         "HALO_ADAMW_MOMENT_BITS": adamw_moment_bits(),
         "HALO_GRADIENT_CHECKPOINTING_PLAN": env_flag("HALO_GRADIENT_CHECKPOINTING_PLAN"),
         "HALO_GRADIENT_CHECKPOINTING_PLAN_BUDGET_FRACTION": env_float(
@@ -94,6 +96,7 @@ def agree_rank_uniform_env() -> None:
         "FLASH_ATTENTION_DETERMINISTIC which attention backend a head_dim-256 model loads (FA4 or its "
         "fallback), HALO_FLEX_SLIDING which one an SDPA run of a sliding-window model loads, "
         "HALO_FP8_WEIGHT_ALLGATHER the dtype and size of every decoder-unit all-gather, "
+        "HALO_DELTA_WEIGHT_ALLGATHER whether a group's all-gather starts with a count exchange and sends a bitmap, "
         "HALO_ADAMW_MOMENT_BITS the format each rank holds and saves AdamWBF16's moments in, "
         "HALO_GRADIENT_CHECKPOINTING_PLAN whether a rank joins the checkpointing plan's collectives, "
         "HALO_GRADIENT_CHECKPOINTING_PLAN_BUDGET_FRACTION the budget each rank resolves that plan under, "
