@@ -22,15 +22,19 @@ def _device_is_sm120(device_index: int) -> bool:
     return torch.cuda.get_device_capability(device_index)[0] == 12
 
 
+def supports_sm120_kernel(device: torch.device, dtype: torch.dtype) -> bool:
+    """Whether the Triton kernels serve ``dtype`` operands on ``device``: bf16 on an SM120 GPU."""
+    return device.type == "cuda" and dtype == torch.bfloat16 and _device_is_sm120(device.index)
+
+
 def runs_sm120_kernel(mat_a: torch.Tensor, mat_b: torch.Tensor, offs: torch.Tensor | None) -> bool:
     """SM120 has no grouped kernel in torch's bf16 ``grouped_mm``: it reads ``offs`` back to the host and loops a
     cuBLAS GEMM per group. The Triton kernels serve bf16 calls with group ends there instead."""
     return (
         offs is not None
-        and mat_a.is_cuda
-        and mat_a.dtype == mat_b.dtype == torch.bfloat16
+        and mat_a.dtype == mat_b.dtype
         and mat_a.dim() == 2
-        and _device_is_sm120(mat_a.device.index)
+        and supports_sm120_kernel(mat_a.device, mat_a.dtype)
     )
 
 
