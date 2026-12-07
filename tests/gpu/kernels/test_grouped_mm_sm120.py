@@ -9,7 +9,13 @@ import torch
 import torch.nn.functional as F
 
 from halo.kernels import grouped_mm as dispatch
-from halo.kernels.grouped_mm import grouped_mm, grouped_mm_with_bias, runs_sm120_kernel
+from halo.kernels.fused_glu import GluCombine
+from halo.kernels.grouped_mm import (
+    grouped_gate_up_glu_with_bias,
+    grouped_mm,
+    grouped_mm_with_bias,
+    runs_sm120_kernel,
+)
 from halo.kernels.grouped_mm_sm120 import (
     BIAS_GRAD_CHUNK,
     BIAS_GRAD_CHUNKED_ROWS,
@@ -120,10 +126,55 @@ def test_grouped_mm_dispatches_bf16_to_the_kernel_and_the_rest_to_torch():
     assert not stock.called  # forward, input and weight gradients all on the kernel
 
 
+def _gate_up_glu_pair(group_rows, k=K, n=N):
+    """The fused gate/up GLU and the three-launch path over the same operands, outputs and every gradient."""
+    torch.manual_seed(1)
+    offs = torch.tensor(group_rows, device="cuda").cumsum(0).to(torch.int32)
+    rows = sum(group_rows)
+    x0 = torch.randn(rows, k, device="cuda", dtype=torch.bfloat16)
+    # Large enough that both GptOss clamps (gate above 7, up beyond +-7) bind on some elements.
+    banks = [torch.randn(EXPERTS, k, n, device="cuda", dtype=torch.bfloat16) * 0.1 for _ in range(2)]
+    biases = [torch.randn(EXPERTS, n, device="cuda", dtype=torch.bfloat16) for _ in range(2)]
+    grad = torch.randn(rows, n, device="cuda", dtype=torch.bfloat16)
+    combine = GluCombine.gptoss(1.702, 7.0)
+    results = []
+    for fused in (True, False):
+        x, gate_w, up_w, gate_b, up_b = (t.clone().requires_grad_() for t in (x0, *banks, *biases))
+        if fused:
+            out = grouped_gate_up_glu_with_bias(x, gate_w, up_w, gate_b, up_b, combine, offs=offs)
+        else:
+            out = combine(
+                grouped_mm_with_bias(x, gate_w, gate_b, offs=offs), grouped_mm_with_bias(x, up_w, up_b, offs=offs)
+            )
+        out.backward(grad)
+        results.append([out.detach(), x.grad, gate_w.grad, up_w.grad, gate_b.grad, up_b.grad])
+    return results
+
+
+def test_fused_gate_up_glu_is_the_three_launch_path_bit_for_bit():
+    """Output and the five gradients: ragged groups with an empty one, one row, every row on one expert, and widths
+    off every tile."""
+    cases = (
+        (GROUP_ROWS, K, N),
+        ((1,) + (0,) * (EXPERTS - 1), K, N),
+        ((0,) * (EXPERTS - 1) + (777,), K, N),
+        (GROUP_ROWS, 1000, 1500),
+    )
+    for group_rows, k, n in cases:
+        fused, plain = _gate_up_glu_pair(group_rows, k, n)
+        same = [torch.equal(f, p) for f, p in zip(fused, plain, strict=True)]
+        assert all(same), (group_rows, k, n, same)
+
+
 @gpu_test_main(exact_world_size=1, prefix="grouped_mm_sm120", partial_state=False)
 def run(ctx) -> dict:
     log(f"SM120 grouped GEMM tests on {torch.cuda.get_device_name()}")
     checks: dict[str, bool] = {}
+    record_check(
+        checks,
+        "fused_gate_up_glu_is_the_three_launch_path_bit_for_bit",
+        test_fused_gate_up_glu_is_the_three_launch_path_bit_for_bit,
+    )
     record_check(
         checks,
         "forward_and_input_gradient_match_the_per_group_product",

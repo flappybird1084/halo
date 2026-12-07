@@ -7,7 +7,14 @@ import torch
 import torch.nn.functional as F
 from torch.autograd import Function
 
-from halo.kernels.grouped_mm_sm120 import grouped_bias_grad, grouped_rows_mm, grouped_weight_grad
+from halo.kernels.fused_glu import GluCombine, glu_kernel_args
+from halo.kernels.grouped_mm_sm120 import (
+    grouped_bias_grad,
+    grouped_gate_up_glu,
+    grouped_rows_mm,
+    grouped_rows_mm_pair,
+    grouped_weight_grad,
+)
 
 # torch's grouped GEMM reads every operand's trailing stride as a multiple of this; a rank or width below it is refused
 # with a stride error at the first matmul, not at construction.
@@ -110,3 +117,39 @@ class _SM120GroupedMMBiasFunction(Function):
 def grouped_mm_with_bias(mat_a, mat_b, bias, *, offs):
     """``grouped_mm`` plus the per-group ``bias`` ``[G, N]``; call only where :func:`runs_sm120_kernel` holds."""
     return _SM120GroupedMMBiasFunction.apply(mat_a, mat_b, bias, offs)
+
+
+class _SM120GateUpGLUFunction(Function):
+    """``combine(x @ gate_w[g] + gate_bias[g], x @ up_w[g] + up_bias[g])`` in one SM120 kernel, saving what the two
+    bias GEMMs and the GLU would save; the backward is theirs bit for bit, the two input gradients summed in one launch."""
+
+    @staticmethod
+    def forward(ctx, x, gate_w, up_w, gate_bias, up_bias, offs, combine):
+        offs = offs.to(torch.int32)
+        gate, up, out = grouped_gate_up_glu(x, gate_w, up_w, gate_bias, up_bias, offs, glu_kernel_args(combine))
+        ctx.save_for_backward(x, gate_w, up_w, offs, gate, up)
+        ctx.combine, ctx.bias_dtype = combine, gate_bias.dtype
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        x, gate_w, up_w, offs, gate, up = ctx.saved_tensors
+        needs_x, needs_gate_w, needs_up_w, needs_gate_bias, needs_up_bias = ctx.needs_input_grad[:5]
+        grad_gate, grad_up = ctx.combine.backward_rows(gate, up, grad_out)
+        _, grad_gate_w = grouped_mm_grads(x, gate_w, grad_gate, offs, False, needs_gate_w)
+        _, grad_up_w = grouped_mm_grads(x, up_w, grad_up, offs, False, needs_up_w)
+        # The two input gradients' sum, rounded as autograd's add of the two 16-bit products rounds it.
+        grad_x = (
+            grouped_rows_mm_pair(grad_gate, grad_up, gate_w.transpose(-2, -1), up_w.transpose(-2, -1), offs)
+            if needs_x
+            else None
+        )
+        grad_gate_bias = grouped_bias_grad(grad_gate, offs, ctx.bias_dtype) if needs_gate_bias else None
+        grad_up_bias = grouped_bias_grad(grad_up, offs, ctx.bias_dtype) if needs_up_bias else None
+        return grad_x, grad_gate_w, grad_up_w, grad_gate_bias, grad_up_bias, None, None
+
+
+def grouped_gate_up_glu_with_bias(x, gate_w, up_w, gate_bias, up_bias, combine: GluCombine, *, offs):
+    """The GLU of the gate and up projections with their biases; call only where :func:`runs_sm120_kernel` holds for
+    both banks and the fused GLU is enabled."""
+    return _SM120GateUpGLUFunction.apply(x, gate_w, up_w, gate_bias, up_bias, offs, combine)
