@@ -30,8 +30,9 @@ NCCL_P2P_PROBE_ENV = "HALO_NCCL_P2P_PROBE"
 NCCL_P2P_COLLECTIVE_CHECK_ENV = "HALO_NCCL_P2P_COLLECTIVE_CHECK"
 # Healthy PCIe Gen5 peer copies measure 50+ GB/s; a host whose P2P path is degraded falls far below.
 P2P_MIN_PEER_COPY_GBPS = 20.0
-# Reduce-scatter bus bandwidth P2P must reach: NCCL's host-memory path runs ~12.5 GB/s on these nodes, P2P 23-46.
-P2P_MIN_REDUCE_SCATTER_GBPS = 15.0
+# Reduce-scatter bus bandwidth P2P must reach. Measured on these nodes: healthy P2P 23-46 GB/s; NCCL's host-memory
+# path ~12.5 GB/s, up to 19 GB/s on one host. Below 20 the host path can be as fast, so P2P is not worth keeping.
+P2P_MIN_REDUCE_SCATTER_GBPS = 20.0
 _PROBE_BYTES = 256 << 20
 _PROBE_TIMEOUT_S = 180
 # Cap on the NCCL check's workers, inside the probe's own timeout.
