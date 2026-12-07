@@ -75,6 +75,7 @@ _MEMBER_ORDERS = {
             "lora_fold",
             "fp8_weight_allgather",
             "delta_weight_allgather",
+            "sparse_embedding_comm",
         ),
         ("fsdp", "tensor_parallel", "expert_parallel"),
         ("rank_uniform_env", "context_parallel"),
