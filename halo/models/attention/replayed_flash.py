@@ -17,26 +17,26 @@ _MAX_HEAD_DIM = 256
 
 
 def _flash_forward(query, key, value, scale):
-    out, logsumexp, *_ = torch.ops.aten._scaled_dot_product_flash_attention(
+    """SDPA flash's forward: the output and the state its backward takes (log-sum-exp, sequence bounds, RNG)."""
+    out, logsumexp, cum_q, cum_k, max_q, max_k, seed, offset, _ = torch.ops.aten._scaled_dot_product_flash_attention(
         query, key, value, 0.0, True, False, scale=scale
     )
-    return out, logsumexp
+    return out, (logsumexp, cum_q, cum_k, seed, offset, max_q, max_k)
 
 
 class _ReplayedFlashAttention(torch.autograd.Function):
-    """``out`` and ``logsumexp`` from the first pass; the backward is SDPA flash's own."""
+    """``out`` and the backward state from the first pass; the backward is SDPA flash's own."""
 
     @staticmethod
-    def forward(ctx, query, key, value, out, logsumexp, scale):
-        ctx.save_for_backward(query, key, value, out, logsumexp)
-        ctx.scale = scale
+    def forward(ctx, query, key, value, out, state, scale):
+        logsumexp, cum_q, cum_k, seed, offset, max_q, max_k = state
+        ctx.save_for_backward(query, key, value, out, logsumexp, cum_q, cum_k, seed, offset)
+        ctx.max_q, ctx.max_k, ctx.scale = max_q, max_k, scale
         return out.view_as(out)
 
     @staticmethod
     def backward(ctx, grad):
-        query, key, value, out, logsumexp = ctx.saved_tensors
-        seq_q, seq_k = query.shape[-2], key.shape[-2]
-        empty = torch.empty(0, dtype=torch.int64, device=query.device)
+        query, key, value, out, logsumexp, cum_q, cum_k, seed, offset = ctx.saved_tensors
         grad_q, grad_k, grad_v = torch.ops.aten._scaled_dot_product_flash_attention_backward(
             grad,
             query,
@@ -44,14 +44,14 @@ class _ReplayedFlashAttention(torch.autograd.Function):
             value,
             out,
             logsumexp,
-            empty,
-            empty,
-            seq_q,
-            seq_k,
+            cum_q,
+            cum_k,
+            ctx.max_q,
+            ctx.max_k,
             0.0,
             True,
-            empty,
-            empty,
+            seed,
+            offset,
             scale=ctx.scale,
         )
         return grad_q, grad_k, grad_v, None, None, None
@@ -85,10 +85,9 @@ def replayed_flash_attention(module, query, key, value, scale: float) -> torch.T
     slot = scope.slot(module, _SLOT)
     if not scope.is_recompute:
         with torch.no_grad():
-            out, logsumexp = _flash_forward(query, key, value, scale)
-        slot["out"], slot["logsumexp"] = out, logsumexp
+            out, state = _flash_forward(query, key, value, scale)
+        slot["out"], slot["state"] = out, state
         result = out
     else:
-        out, logsumexp = slot.pop("out"), slot.pop("logsumexp")
-        result = _ReplayedFlashAttention.apply(query, key, value, out, logsumexp, scale)
+        result = _ReplayedFlashAttention.apply(query, key, value, slot.pop("out"), slot.pop("state"), scale)
     return result.transpose(1, 2).contiguous()

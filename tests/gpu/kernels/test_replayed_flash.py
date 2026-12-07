@@ -1,7 +1,13 @@
 #!/usr/bin/env python
 """A checkpointed causal attention layer whose recompute replays the first pass's flash output trains exactly as the
 same layer through SDPA's flash path: outputs, input and weight gradients, at GQA widths, batch 1 and 3, lengths off
-any tile, one flash forward per layer and pass fewer; outside a checkpoint and in eval nothing is replayed."""
+any tile, one flash forward per layer and pass fewer; outside a checkpoint and in eval nothing is replayed. Compared
+under deterministic algorithms: flash's default backward sums dQ with atomics, so SDPA itself differs run to run."""
+
+import os
+
+# Before any cuBLAS handle exists, for deterministic algorithms.
+os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 
 import torch
 import torch.nn as nn
@@ -59,11 +65,15 @@ def _flash_forwards(replay: bool, batch: int, seq: int) -> int:
 
 
 def test_replay_trains_as_sdpa_flash():
-    for batch in (1, 3):
-        for seq in LENGTHS:
-            want, got = _run(False, batch, seq), _run(True, batch, seq)
-            same = [torch.equal(g, w) for g, w in zip(got, want, strict=True)]
-            assert all(same), (batch, seq, same)
+    torch.use_deterministic_algorithms(True)
+    try:
+        for batch in (1, 3):
+            for seq in LENGTHS:
+                want, got = _run(False, batch, seq), _run(True, batch, seq)
+                same = [torch.equal(g, w) for g, w in zip(got, want, strict=True)]
+                assert all(same), (batch, seq, same)
+    finally:
+        torch.use_deterministic_algorithms(False)
     print(f"  PASSED: replayed recompute bit-identical to SDPA flash at batch 1, 3 and lengths {LENGTHS}")
 
 
@@ -95,7 +105,9 @@ def run(ctx) -> dict:
     checks: dict[str, bool] = {}
     record_check(checks, "replay_trains_as_sdpa_flash", test_replay_trains_as_sdpa_flash)
     record_check(checks, "recompute_runs_no_flash_forward", test_recompute_runs_no_flash_forward)
-    record_check(checks, "nothing_replays_outside_a_training_checkpoint", test_nothing_replays_outside_a_training_checkpoint)
+    record_check(
+        checks, "nothing_replays_outside_a_training_checkpoint", test_nothing_replays_outside_a_training_checkpoint
+    )
     return {"checks": checks}
 
 
