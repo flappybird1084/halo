@@ -485,7 +485,8 @@ def flex_sliding_attention(
             return _varlen_causal_attention(query, key, value, documents, scale), None
     causal = query.shape[-2] > 1 and (getattr(module, "is_causal", True) if is_causal is None else is_causal)
     if (
-        all(kwargs.get(name) is None for name in (*_SDPA_ONLY_KWARGS, "output_attentions"))
+        all(kwargs.get(name) is None for name in _SDPA_ONLY_KWARGS)
+        and not kwargs.get("output_attentions", False)
         and sliding_window is None
         and replays(query, key, value, attention_mask, dropout, causal)
     ):
