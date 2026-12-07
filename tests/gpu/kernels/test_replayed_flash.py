@@ -79,7 +79,8 @@ def test_replay_trains_as_sdpa_flash():
 
 def test_recompute_runs_no_flash_forward():
     plain, replayed = _flash_forwards(False, 1, 1000), _flash_forwards(True, 1, 1000)
-    assert (plain, replayed) == (6, 3), (plain, replayed)
+    # Three layers, each run forward and recomputed; a GPU may launch more than one forward kernel per call.
+    assert plain > 0 and plain == 2 * replayed, (plain, replayed)
     print(f"  PASSED: flash forwards per step {plain} -> {replayed}")
 
 
