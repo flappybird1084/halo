@@ -17,6 +17,7 @@ from halo.kernels.fp32_matmul import bmm_fp32, to_autocast_dtype
 from halo.log import warn_once
 from halo.models.attention.gpt_oss_sinks import RESOLVED_SINKS_RESET_ATTR, uses_gpt_oss_sinks
 from halo.models.attention.layout import AttentionCall, attention_call, attention_calls, has_sliding_window_layers
+from halo.models.attention.replayed_flash import replayed_flash_attention, replays
 from halo.models.attention.selection import (
     FLASH_MAX_HEAD_DIM,
     declared_model_class,
@@ -482,6 +483,14 @@ def flex_sliding_attention(
         documents = causal_documents(attention_mask)
         if documents is not None:
             return _varlen_causal_attention(query, key, value, documents, scale), None
+    causal = query.shape[-2] > 1 and (getattr(module, "is_causal", True) if is_causal is None else is_causal)
+    if (
+        all(kwargs.get(name) is None for name in _SDPA_ONLY_KWARGS)
+        and not kwargs.get("output_attentions", False)
+        and sliding_window is None
+        and replays(query, key, value, attention_mask, dropout, causal)
+    ):
+        return replayed_flash_attention(module, query, key, value, scale), None
     return ALL_ATTENTION_FUNCTIONS["sdpa"](
         module, query, key, value, attention_mask, dropout=dropout, scaling=scaling, is_causal=is_causal, **kwargs
     )
