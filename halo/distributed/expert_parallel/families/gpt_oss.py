@@ -9,7 +9,7 @@ import torch.nn.functional as F
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
 from halo.kernels import expert_ffn_sm120
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
-from halo.kernels.grouped_mm import grouped_mm_with_bias, runs_sm120_kernel
+from halo.kernels.grouped_mm import grouped_gate_up_glu_with_bias, grouped_mm_with_bias, runs_sm120_kernel
 from halo.kernels.moe_permute import MoEExpertBiasGather
 from halo.kernels.moe_route_sort import sort_routing_by_expert
 from halo.models.gradient_checkpointing import active_recompute_scope
@@ -204,10 +204,28 @@ class EPGptOssMoELayer(EPMoELayerBase):
     ) -> torch.Tensor:
         """Three grouped GEMM calls (gate, up, down) with de-interleaved weights, each plus its expert bias."""
         gate_attr, up_attr = self._deinterleaved_gate_up_attrs()
-        gate = self._grouped_proj_with_bias(sorted_tokens, gate_attr, offs, output_dtype, sorted_expert_ids)
-        up = self._grouped_proj_with_bias(sorted_tokens, up_attr, offs, output_dtype, sorted_expert_ids)
-        gated = self._gptoss_glu(gate, up)
+        gated = self._fused_gate_up_glu(sorted_tokens, gate_attr, up_attr, offs, output_dtype)
+        if gated is None:
+            gate = self._grouped_proj_with_bias(sorted_tokens, gate_attr, offs, output_dtype, sorted_expert_ids)
+            up = self._grouped_proj_with_bias(sorted_tokens, up_attr, offs, output_dtype, sorted_expert_ids)
+            gated = self._gptoss_glu(gate, up)
         return self._grouped_proj_with_bias(gated.to(output_dtype), "down_proj", offs, output_dtype, sorted_expert_ids)
+
+    def _fused_gate_up_glu(
+        self, x: torch.Tensor, gate_attr: str, up_attr: str, offs: torch.Tensor, out_dtype: torch.dtype
+    ) -> torch.Tensor | None:
+        """Both projections and the GLU in one SM120 kernel, bit for bit the three-launch path; ``None`` where that
+        path's bias epilogue or fused GLU would not serve."""
+        biases = [getattr(self, f"{attr}_bias", None) for attr in (gate_attr, up_attr)]
+        if None in biases or not fused_glu_enabled() or (self._lowp is not None and self._lowp.enabled):
+            return None
+        if self._expert_adapters_enabled and {gate_attr, up_attr} & set(self._expert_lora_attrs):
+            return None
+        gate_w, up_w = (getattr(self, attr).to(out_dtype) for attr in (gate_attr, up_attr))
+        if not runs_sm120_kernel(x, gate_w, offs):
+            return None
+        gate_bias, up_bias = (bias.to(out_dtype) for bias in biases)
+        return grouped_gate_up_glu_with_bias(x, gate_w, up_w, gate_bias, up_bias, self._gptoss_glu, offs=offs)
 
     def _grouped_proj_with_bias(
         self, x: torch.Tensor, weight_attr: str, offs: torch.Tensor, out_dtype: torch.dtype, eids: torch.Tensor

@@ -113,6 +113,23 @@ def _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED: tl.constexpr, UP
     return activated, up_g, gate_a, s, glu
 
 
+@triton.jit
+def glu_combine(
+    gate, up, alpha, limit, ACTIVATION: tl.constexpr, CLAMP_ACTIVATED: tl.constexpr, UP_PLUS_ONE: tl.constexpr
+):
+    """The combine of fp32 ``gate`` and ``up`` tiles; every kernel that forms the GLU output calls it, so they agree
+    bit for bit."""
+    if ACTIVATION == 0:
+        out = gate * tl.sigmoid(gate) * up
+    elif ACTIVATION == 1:
+        activated, _ = _gelu_tanh_terms(gate)
+        out = activated * up
+    else:
+        activated, up_g, _, _, _ = _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
+        out = activated * up_g
+    return out
+
+
 # ``n_rows`` changes every step; specialized, each class of it (1, a multiple of 16, neither) would compile
 # its own binary, an unseen one between an EP dispatch and its combine.
 @triton.jit(do_not_specialize=["n_rows"])
@@ -141,14 +158,7 @@ def _glu_fwd_kernel(
         mask = col_mask & (row < n_rows)
         gate = tl.load(gate_ptr + row * stride_gate + cols, mask=mask).to(tl.float32)
         up = tl.load(up_ptr + row * stride_up + cols, mask=mask).to(tl.float32)
-        if ACTIVATION == 0:
-            out = gate * tl.sigmoid(gate) * up
-        elif ACTIVATION == 1:
-            activated, _ = _gelu_tanh_terms(gate)
-            out = activated * up
-        else:
-            activated, up_g, _, _, _ = _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
-            out = activated * up_g
+        out = glu_combine(gate, up, alpha, limit, ACTIVATION, CLAMP_ACTIVATED, UP_PLUS_ONE)
         tl.store(out_ptr + row * width + cols, out, mask=mask)
 
 
@@ -211,7 +221,7 @@ def _as_rows(t: torch.Tensor) -> torch.Tensor:
     return t.reshape(-1, t.shape[-1])
 
 
-def _kernel_args(combine: GluCombine) -> dict:
+def glu_kernel_args(combine: GluCombine) -> dict:
     return {
         "alpha": combine.alpha,
         "limit": combine.limit,
@@ -225,7 +235,9 @@ def _glu_forward(gate: torch.Tensor, up: torch.Tensor, combine: GluCombine) -> t
     n_rows, width = gate.shape
     out = torch.empty((n_rows, width), device=gate.device, dtype=gate.dtype)
     grid, tile = _glu_launch(n_rows, width)
-    _glu_fwd_kernel[grid](gate, up, out, n_rows, width, gate.stride(0), up.stride(0), **_kernel_args(combine), **tile)
+    _glu_fwd_kernel[grid](
+        gate, up, out, n_rows, width, gate.stride(0), up.stride(0), **glu_kernel_args(combine), **tile
+    )
     return out
 
 
@@ -251,7 +263,7 @@ def _glu_backward(
         up.stride(0),
         dgate.stride(0),
         dup.stride(0),
-        **_kernel_args(combine),
+        **glu_kernel_args(combine),
         **tile,
     )
 

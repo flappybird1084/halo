@@ -9,6 +9,7 @@ import triton
 import triton.language as tl
 
 from halo.kernels import weight_grad_norms
+from halo.kernels.fused_glu import glu_combine
 
 
 @triton.jit
@@ -90,6 +91,148 @@ def _grouped_rows_kernel(
             d_ptrs = dot_ptr + offs_m[:, None] * stride_dm + offs_n[None, :]
             d = tl.load(d_ptrs, mask=mask_m[:, None] & mask_n[None, :], other=0.0).to(tl.float32)
             tl.store(row_dot_ptr + offs_m * tl.cdiv(N, BLOCK_N) + pid_n, tl.sum(acc * d, axis=1), mask=mask_m)
+
+
+@triton.jit(do_not_specialize=["rows"])
+def _grouped_gate_up_kernel(
+    a_ptr,
+    gate_w_ptr,
+    up_w_ptr,
+    gate_bias_ptr,
+    up_bias_ptr,
+    gate_ptr,
+    up_ptr,
+    out_ptr,
+    offs_ptr,
+    rows,
+    N,
+    K,
+    stride_am,
+    stride_ak,
+    stride_we,
+    stride_wk,
+    stride_wn,
+    stride_bias,
+    stride_cm,
+    alpha,
+    limit,
+    GROUPS: tl.constexpr,
+    ACTIVATION: tl.constexpr,
+    CLAMP_ACTIVATED: tl.constexpr,
+    UP_PLUS_ONE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """:func:`_grouped_rows_kernel`'s gate and up projections of one row tile together, one accumulator each over the
+    same ``A`` tiles, each plus its bias and rounded as that kernel stores it; the GLU of the rounded pair is stored
+    too. The two weight banks share strides."""
+    pid_n = tl.program_id(0)
+    group, row_begin, row_end = _row_tile(offs_ptr, tl.program_id(1), GROUPS, BLOCK_M)
+    if group >= 0:
+        offs_m = (row_begin + tl.arange(0, BLOCK_M)).to(tl.int64)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        offs_k = tl.arange(0, BLOCK_K)
+        mask_m = offs_m < row_end
+        mask_n = offs_n < N
+        a_ptrs = a_ptr + offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak
+        w_offs = group.to(tl.int64) * stride_we + offs_k[:, None] * stride_wk + offs_n[None, :] * stride_wn
+        acc_gate = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        acc_up = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        for k in range(0, tl.cdiv(K, BLOCK_K)):
+            k_left = K - k * BLOCK_K
+            a = tl.load(a_ptrs, mask=mask_m[:, None] & (offs_k[None, :] < k_left), other=0.0)
+            w_mask = (offs_k[:, None] < k_left) & mask_n[None, :]
+            acc_gate = tl.dot(a, tl.load(gate_w_ptr + w_offs, mask=w_mask, other=0.0), acc_gate)
+            acc_up = tl.dot(a, tl.load(up_w_ptr + w_offs, mask=w_mask, other=0.0), acc_up)
+            a_ptrs += BLOCK_K * stride_ak
+            w_offs += BLOCK_K * stride_wk
+        bias_offs = group.to(tl.int64) * stride_bias + offs_n
+        acc_gate += tl.load(gate_bias_ptr + bias_offs, mask=mask_n, other=0.0).to(tl.float32)[None, :]
+        acc_up += tl.load(up_bias_ptr + bias_offs, mask=mask_n, other=0.0).to(tl.float32)[None, :]
+        gate = acc_gate.to(gate_ptr.dtype.element_ty)
+        up = acc_up.to(up_ptr.dtype.element_ty)
+        mask = mask_m[:, None] & mask_n[None, :]
+        c_offs = offs_m[:, None] * stride_cm + offs_n[None, :]
+        tl.store(gate_ptr + c_offs, gate, mask=mask)
+        tl.store(up_ptr + c_offs, up, mask=mask)
+        out = glu_combine(
+            gate.to(tl.float32), up.to(tl.float32), alpha, limit, ACTIVATION, CLAMP_ACTIVATED, UP_PLUS_ONE
+        )
+        tl.store(out_ptr + c_offs, out.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+@triton.jit
+def _rows_product(
+    a_ptrs,
+    b_ptrs,
+    mask_m,
+    mask_n,
+    K,
+    stride_ak,
+    stride_bk,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """The fp32 ``[BLOCK_M, BLOCK_N]`` product of a row tile, in :func:`_grouped_rows_kernel`'s K order."""
+    offs_k = tl.arange(0, BLOCK_K)
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for k in range(0, tl.cdiv(K, BLOCK_K)):
+        k_left = K - k * BLOCK_K
+        a = tl.load(a_ptrs, mask=mask_m[:, None] & (offs_k[None, :] < k_left), other=0.0)
+        b = tl.load(b_ptrs, mask=(offs_k[:, None] < k_left) & mask_n[None, :], other=0.0)
+        acc = tl.dot(a, b, acc)
+        a_ptrs += BLOCK_K * stride_ak
+        b_ptrs += BLOCK_K * stride_bk
+    return acc
+
+
+@triton.jit(do_not_specialize=["rows"])
+def _grouped_rows_pair_kernel(
+    a_ptr,
+    a2_ptr,
+    b_ptr,
+    b2_ptr,
+    c_ptr,
+    offs_ptr,
+    rows,
+    N,
+    K,
+    stride_am,
+    stride_ak,
+    stride_be,
+    stride_bk,
+    stride_bn,
+    stride_cm,
+    stride_cn,
+    GROUPS: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """``C = A @ B[g] + A2 @ B2[g]`` as two :func:`_grouped_rows_kernel` launches and a 16-bit add compute it: each
+    product rounded to ``C``'s dtype on its own, then the two summed in fp32 and rounded once more. The pairs share
+    strides."""
+    pid_n = tl.program_id(0)
+    group, row_begin, row_end = _row_tile(offs_ptr, tl.program_id(1), GROUPS, BLOCK_M)
+    if group >= 0:
+        offs_m = (row_begin + tl.arange(0, BLOCK_M)).to(tl.int64)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        offs_k = tl.arange(0, BLOCK_K)
+        mask_m = offs_m < row_end
+        mask_n = offs_n < N
+        a_offs = offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak
+        b_offs = group.to(tl.int64) * stride_be + offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn
+        first = _rows_product(
+            a_ptr + a_offs, b_ptr + b_offs, mask_m, mask_n, K, stride_ak, stride_bk, BLOCK_M, BLOCK_N, BLOCK_K
+        )
+        second = _rows_product(
+            a2_ptr + a_offs, b2_ptr + b_offs, mask_m, mask_n, K, stride_ak, stride_bk, BLOCK_M, BLOCK_N, BLOCK_K
+        )
+        total = first.to(c_ptr.dtype.element_ty).to(tl.float32) + second.to(c_ptr.dtype.element_ty).to(tl.float32)
+        c_ptrs = c_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn
+        tl.store(c_ptrs, total.to(c_ptr.dtype.element_ty), mask=mask_m[:, None] & mask_n[None, :])
 
 
 @triton.jit
@@ -194,6 +337,8 @@ ROWS_CONFIG = (128, 128, 32, 4, 3)
 # For a K-contiguous B (the transposed weight of the input gradient), a deeper K tile: 1.5x at 1k tokens, even past 4k.
 ROWS_K_CONTIGUOUS_CONFIG = (128, 128, 64, 4, 2)
 WEIGHT_GRAD_CONFIG = (32, 128, 128, 4, 3)
+# Two accumulators: a narrower column tile than the single projection's.
+GATE_UP_CONFIG = (128, 64, 32, 4, 4)
 # Rows up to which the weight-gradient launch also sums its norm. On an RTX PRO 6000 the sum still won 0.9% of a
 # 16k-token step (65,536 rows); its reduce slows a compute-bound launch by 3-7% on an RTX 4070 SUPER from 32k rows,
 # which past some row count outweighs the clip's read of the bank. Unmeasured past this many.
@@ -252,6 +397,98 @@ def grouped_rows_mm(
         num_stages=stages,
     )
     return out if row_dot is None else (out, dots.sum(dim=1))
+
+
+def grouped_rows_mm_pair(a, a2, b, b2, offs, config=None):
+    """``grouped_rows_mm(a, b, offs) + grouped_rows_mm(a2, b2, offs)`` bit for bit in one launch, with no second
+    ``[R, N]`` product written and read back; the pairs share strides."""
+    if a.stride() != a2.stride() or b.stride() != b2.stride():
+        raise ValueError(f"a pair shares strides, got {a.stride()}/{a2.stride()} and {b.stride()}/{b2.stride()}")
+    k_contiguous = b.stride(1) == 1 and b.stride(2) != 1
+    block_m, block_n, block_k, warps, stages = config or (ROWS_K_CONTIGUOUS_CONFIG if k_contiguous else ROWS_CONFIG)
+    rows, k = a.shape
+    groups, _, n = b.shape
+    out = torch.empty((rows, n), device=a.device, dtype=a.dtype)
+    grid = (triton.cdiv(n, block_n), triton.cdiv(rows, block_m) + groups)
+    _grouped_rows_pair_kernel[grid](
+        a,
+        a2,
+        b,
+        b2,
+        out,
+        offs,
+        rows,
+        n,
+        k,
+        a.stride(0),
+        a.stride(1),
+        b.stride(0),
+        b.stride(1),
+        b.stride(2),
+        out.stride(0),
+        out.stride(1),
+        GROUPS=groups,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        BLOCK_K=block_k,
+        num_warps=warps,
+        num_stages=stages,
+    )
+    return out
+
+
+def grouped_gate_up_glu(
+    a: torch.Tensor,
+    gate_w: torch.Tensor,
+    up_w: torch.Tensor,
+    gate_bias: torch.Tensor,
+    up_bias: torch.Tensor,
+    offs: torch.Tensor,
+    glu_args: dict,
+    config=None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``(gate, up, glu(gate, up))``, each ``[R, N]``: bit for bit two :func:`grouped_rows_mm` calls with their biases
+    and the fused GLU kernel over their outputs. ``glu_args`` are :func:`~halo.kernels.fused_glu.glu_kernel_args`."""
+    if gate_w.stride() != up_w.stride() or gate_bias.stride() != up_bias.stride():
+        raise ValueError(
+            f"gate and up banks and biases must share strides, got {gate_w.stride()}/{up_w.stride()} and "
+            f"{gate_bias.stride()}/{up_bias.stride()}"
+        )
+    block_m, block_n, block_k, warps, stages = config or GATE_UP_CONFIG
+    rows, k = a.shape
+    groups, _, n = gate_w.shape
+    gate = torch.empty((rows, n), device=a.device, dtype=a.dtype)
+    up, out = torch.empty_like(gate), torch.empty_like(gate)
+    grid = (triton.cdiv(n, block_n), triton.cdiv(rows, block_m) + groups)
+    _grouped_gate_up_kernel[grid](
+        a,
+        gate_w,
+        up_w,
+        gate_bias,
+        up_bias,
+        gate,
+        up,
+        out,
+        offs,
+        rows,
+        n,
+        k,
+        a.stride(0),
+        a.stride(1),
+        gate_w.stride(0),
+        gate_w.stride(1),
+        gate_w.stride(2),
+        gate_bias.stride(0),
+        gate.stride(0),
+        **glu_args,
+        GROUPS=groups,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        BLOCK_K=block_k,
+        num_warps=warps,
+        num_stages=stages,
+    )
+    return gate, up, out
 
 
 def grouped_weight_grad(
