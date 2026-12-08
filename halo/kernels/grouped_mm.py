@@ -131,25 +131,32 @@ class _SM120GateUpGLUFunction(Function):
     def forward(ctx, x, gate_w, up_w, gate_bias, up_bias, offs, combine):
         offs = offs.to(torch.int32)
         gate, up, out = grouped_gate_up_glu(x, gate_w, up_w, gate_bias, up_bias, offs, glu_kernel_args(combine))
-        ctx.save_for_backward(x, gate_w, up_w, offs, gate, up)
+        ctx.save_for_backward(x, gate_w, up_w, offs)
+        # Held outside the saved tensors so the backward frees them once the GLU's gradient is taken, as the three-launch
+        # path frees the GLU's inputs before its GEMMs' backward; nothing outside this Function sees them.
+        ctx.gate_up = (gate, up)
         ctx.combine, ctx.bias_dtype = combine, gate_bias.dtype
         return out
 
     @staticmethod
     def backward(ctx, grad_out):
-        x, gate_w, up_w, offs, gate, up = ctx.saved_tensors
+        x, gate_w, up_w, offs = ctx.saved_tensors
         needs_x, needs_gate_w, needs_up_w, needs_gate_bias, needs_up_bias = ctx.needs_input_grad[:5]
+        gate, up = ctx.gate_up
+        ctx.gate_up = None
         grad_gate, grad_up = ctx.combine.backward_rows(gate, up, grad_out)
-        _, grad_gate_w = grouped_mm_grads(x, gate_w, grad_gate, offs, False, needs_gate_w)
-        _, grad_up_w = grouped_mm_grads(x, up_w, grad_up, offs, False, needs_up_w)
+        del gate, up
+        grad_gate_bias = grouped_bias_grad(grad_gate, offs, ctx.bias_dtype) if needs_gate_bias else None
+        grad_up_bias = grouped_bias_grad(grad_up, offs, ctx.bias_dtype) if needs_up_bias else None
         # The two input gradients' sum, rounded as autograd's add of the two 16-bit products rounds it.
         grad_x = (
             grouped_rows_mm_pair(grad_gate, grad_up, gate_w.transpose(-2, -1), up_w.transpose(-2, -1), offs)
             if needs_x
             else None
         )
-        grad_gate_bias = grouped_bias_grad(grad_gate, offs, ctx.bias_dtype) if needs_gate_bias else None
-        grad_up_bias = grouped_bias_grad(grad_up, offs, ctx.bias_dtype) if needs_up_bias else None
+        _, grad_gate_w = grouped_mm_grads(x, gate_w, grad_gate, offs, False, needs_gate_w)
+        del grad_gate
+        _, grad_up_w = grouped_mm_grads(x, up_w, grad_up, offs, False, needs_up_w)
         return grad_x, grad_gate_w, grad_up_w, grad_gate_bias, grad_up_bias, None, None
 
 

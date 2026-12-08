@@ -166,6 +166,40 @@ def test_fused_gate_up_glu_is_the_three_launch_path_bit_for_bit():
         assert all(same), (group_rows, k, n, same)
 
 
+def test_fused_gate_up_glu_peaks_no_higher_than_the_three_launch_path():
+    """Forward and backward of one layer's gate/up/GLU at 8,192 rows, peak allocation above what both hold before."""
+    torch.manual_seed(2)
+    rows = 8192
+    offs = torch.linspace(0, rows, EXPERTS + 1, device="cuda")[1:].to(torch.int32)
+    combine = GluCombine.gptoss(1.702, 7.0)
+    peaks = []
+    for fused in (True, False):
+        x = torch.randn(rows, K, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        gate_w, up_w = (
+            (torch.randn(EXPERTS, K, N, device="cuda", dtype=torch.bfloat16) * 0.02).requires_grad_() for _ in range(2)
+        )
+        gate_b, up_b = (
+            torch.zeros(EXPERTS, N, device="cuda", dtype=torch.bfloat16, requires_grad=True) for _ in range(2)
+        )
+        grad = torch.randn(rows, N, device="cuda", dtype=torch.bfloat16)
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        start = torch.cuda.memory_allocated()
+        if fused:
+            out = grouped_gate_up_glu_with_bias(x, gate_w, up_w, gate_b, up_b, combine, offs=offs)
+        else:
+            out = combine(
+                grouped_mm_with_bias(x, gate_w, gate_b, offs=offs), grouped_mm_with_bias(x, up_w, up_b, offs=offs)
+            )
+        out.backward(grad)
+        torch.cuda.synchronize()
+        peaks.append(torch.cuda.max_memory_allocated() - start)
+        del x, gate_w, up_w, gate_b, up_b, grad, out
+    assert peaks[0] <= peaks[1], (
+        f"fused peak {peaks[0] / 2**20:.0f} MiB over the three-launch {peaks[1] / 2**20:.0f} MiB"
+    )
+
+
 @gpu_test_main(exact_world_size=1, prefix="grouped_mm_sm120", partial_state=False)
 def run(ctx) -> dict:
     log(f"SM120 grouped GEMM tests on {torch.cuda.get_device_name()}")
@@ -174,6 +208,11 @@ def run(ctx) -> dict:
         checks,
         "fused_gate_up_glu_is_the_three_launch_path_bit_for_bit",
         test_fused_gate_up_glu_is_the_three_launch_path_bit_for_bit,
+    )
+    record_check(
+        checks,
+        "fused_gate_up_glu_peaks_no_higher_than_the_three_launch_path",
+        test_fused_gate_up_glu_peaks_no_higher_than_the_three_launch_path,
     )
     record_check(
         checks,
