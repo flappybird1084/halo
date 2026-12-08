@@ -62,16 +62,22 @@ def delta_weight_all_gather_reserve_gib() -> float:
 
 
 class HeldCopyBudget:
-    """Which groups keep their gathered copy at their post-backward reshard. A copy kept costs its bytes over a dense
-    run until the next gather, so a group keeps it only while this rank's allocated memory, plus what the rest of the
-    backward still allocates (the remaining groups' gradient shards and one group's unsharded gradient twice over), stays
-    within the larger of two limits: the allocation when the step's first group decided, before any copy was kept (the
-    dense run's level then, at most its peak), and the GPU's capacity less a reserve. Where the GPU is nearly full the
-    first limit holds the run to the dense one's memory; elsewhere every copy fits. Decisions are rank-local: a rank that
-    frees a copy makes the whole group gather dense next (see :meth:`DeltaWeightAllGather._held`)."""
+    """Which groups keep their gathered copy at their post-backward reshard. A kept copy costs its bytes over a dense
+    run until the next gather, and the rest of the backward still allocates the remaining groups' gradient shards and
+    one group's unsharded gradient twice over (``coming``). A group keeps its copy when either test holds:
 
-    def __init__(self, allocated=None, capacity: int | None = None):
+    - dense level: allocated memory plus ``coming`` stays within the allocation when the step's first group decided,
+      before any copy was kept, so the run allocates no more than the dense one would from there on;
+    - free room: the caching allocator's reserved memory plus ``coming`` stays within the GPU's capacity less
+      ``HALO_DELTA_WEIGHT_ALLGATHER_RESERVE_GIB``. Reserved memory is what can run out, fragmentation included, so a
+      copy kept on this test cannot push the rank out of memory.
+
+    Decisions are rank-local: a rank that frees a copy makes the whole group gather dense next
+    (see :meth:`DeltaWeightAllGather._held`)."""
+
+    def __init__(self, allocated=None, reserved=None, capacity: int | None = None):
         self.allocated = allocated if allocated is not None else torch.cuda.memory_allocated
+        self.reserved = reserved if reserved is not None else torch.cuda.memory_reserved
         self.capacity = capacity
         self.groups: list[DeltaWeightAllGather] = []
         self.anchor: int | None = None
@@ -91,8 +97,8 @@ class HeldCopyBudget:
         rest = [other for other in self.groups if id(other) not in self.decided]
         coming = sum(other.shard_bytes for other in rest) + 2 * max((other.held_bytes for other in rest), default=0)
         capacity = self.capacity if self.capacity is not None else torch.cuda.mem_get_info()[1]
-        limit = max(self.anchor, capacity - int(delta_weight_all_gather_reserve_gib() * 2**30))
-        return now + coming <= limit
+        room = capacity - int(delta_weight_all_gather_reserve_gib() * 2**30)
+        return now + coming <= self.anchor or self.reserved() + coming <= room
 
 
 class DeltaWeightAllGather(AllGather):
