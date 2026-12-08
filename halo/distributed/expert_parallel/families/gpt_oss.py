@@ -9,7 +9,13 @@ import torch.nn.functional as F
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
 from halo.kernels import expert_ffn_sm120
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
-from halo.kernels.grouped_mm import grouped_gate_up_glu_with_bias, grouped_mm_with_bias, runs_sm120_kernel
+from halo.kernels.grouped_mm import (
+    grouped_gate_up_glu_with_bias,
+    grouped_mm_with_bias,
+    runs_sm120_kernel,
+    supports_sm120_kernel,
+)
+from halo.kernels.grouped_mm_sm120 import warm_grouped_bias_grad
 from halo.kernels.moe_permute import MoEExpertBiasGather
 from halo.kernels.moe_route_sort import sort_routing_by_expert
 from halo.models.gradient_checkpointing import active_recompute_scope
@@ -194,6 +200,15 @@ class EPGptOssMoELayer(EPMoELayerBase):
             keep_expert_out=not expert_ffn_sm120.DROP_EXPERT_OUTPUT,
             output_unread=expert_ffn_sm120.DROP_EXPERT_OUTPUT and scope is not None and scope.is_recompute,
         )
+
+    def _warm_expert_gemm(self, device: torch.device, dtype: torch.dtype, hidden: int) -> None:
+        """Also the SM120 expert-bias gradient past its chunking threshold, which the warm-up's few rows per expert
+        never reach and a long receive would otherwise compile inside the dispatch-to-combine span."""
+        super()._warm_expert_gemm(device, dtype, hidden)
+        attrs = (*self._deinterleaved_gate_up_attrs(), "down_proj")
+        biases = [bias for bias in (getattr(self, f"{attr}_bias", None) for attr in attrs) if bias is not None]
+        if biases and (self._lowp is None or not self._lowp.enabled) and supports_sm120_kernel(device, dtype):
+            warm_grouped_bias_grad(self.experts_per_rank, {bias.shape[-1] for bias in biases}, device, dtype)
 
     def _grouped_expert_ffn(
         self,

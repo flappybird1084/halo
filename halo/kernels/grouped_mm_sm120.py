@@ -558,3 +558,12 @@ def grouped_bias_grad(grad: torch.Tensor, offs: torch.Tensor, dtype: torch.dtype
     tiles = (torch.diff(offs, prepend=offs.new_zeros(1)) + (BIAS_GRAD_CHUNK - 1)) // BIAS_GRAD_CHUNK
     tile_sums = _group_row_sums(grad, offs, torch.float32, BIAS_GRAD_CHUNK)
     return _group_row_sums(tile_sums, torch.cumsum(tiles, 0, dtype=torch.int32), dtype)
+
+
+def warm_grouped_bias_grad(groups: int, widths: set[int], device: torch.device, dtype: torch.dtype) -> None:
+    """Launch :func:`grouped_bias_grad` past :data:`BIAS_GRAD_CHUNKED_ROWS` rows at each bias width, so the chunked
+    kernels a long receive takes never compile mid-run; the shorter receives' kernel is warmed by any call."""
+    rows = BIAS_GRAD_CHUNKED_ROWS + 1
+    offs = (torch.arange(1, groups + 1, device=device, dtype=torch.int64) * rows // groups).to(torch.int32)
+    for width in sorted(widths):
+        grouped_bias_grad(torch.zeros((rows, width), device=device, dtype=dtype), offs, dtype)
