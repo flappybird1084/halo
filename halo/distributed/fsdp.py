@@ -23,7 +23,11 @@ from torch.distributed.tensor import DTensor
 from torch.distributed.utils import _apply_to_tensors
 from transformers.modeling_utils import PreTrainedModel
 
-from halo.distributed.delta_weight_allgather import DeltaWeightAllGather, delta_weight_all_gather_enabled
+from halo.distributed.delta_weight_allgather import (
+    DeltaWeightAllGather,
+    HeldCopyBudget,
+    delta_weight_all_gather_enabled,
+)
 from halo.distributed.fp8_weight_allgather import MXFP8WeightAllGather, fp8_weight_all_gather_enabled
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
 from halo.models.introspection.loops import module_calls
@@ -180,12 +184,12 @@ def _uniform_dtype_split(layer: nn.Module, left_out: "IdentityParamSet") -> list
     return min((split_below(layer, dtype) for dtype in candidates), key=len)
 
 
-def _install_delta_weight_all_gather(module: nn.Module, name: str) -> bool:
+def _install_delta_weight_all_gather(module: nn.Module, name: str, budget: HeldCopyBudget) -> bool:
     """Give ``module``'s shard group the changed-weights all-gather; False when it holds no parameter."""
     group = module._get_fsdp_state()._fsdp_param_group
     if group is None:
         return False
-    module.set_custom_all_gather(DeltaWeightAllGather(group.fsdp_params, name))
+    module.set_custom_all_gather(DeltaWeightAllGather(group.fsdp_params, name, budget))
     return True
 
 
@@ -397,6 +401,7 @@ def apply_fsdp2_per_layer(
             and dp_mesh.size() > 1
             and not reshard_after_forward
         )
+        held_copies = HeldCopyBudget() if delta_gather else None
         fp8_gather = MXFP8WeightAllGather() if fp8_weight_all_gather_enabled() and dp_mesh.size() > 1 else None
         for unit in units:
             unit_layers = [layers[index] for index in unit]
@@ -405,7 +410,9 @@ def apply_fsdp2_per_layer(
                 for module in splits[index]:
                     _shard(module, reserved=root_reserved)
             _shard(*unit_layers, reserved=root_reserved)
-            delta_installed = delta_gather and _install_delta_weight_all_gather(unit_layers[0], f"unit {unit[0]}")
+            delta_installed = delta_gather and _install_delta_weight_all_gather(
+                unit_layers[0], f"unit {unit[0]}", held_copies
+            )
             if not delta_installed and fp8_gather is not None:
                 # Opt-in: the unit's bf16 weights cross the wire as MXFP8 (masters, grads and optimizer stay bf16).
                 unit_layers[0].set_custom_all_gather(fp8_gather)
@@ -430,7 +437,7 @@ def apply_fsdp2_per_layer(
         if (
             layers is not None
             and delta_gather
-            and _install_delta_weight_all_gather(model, "root")
+            and _install_delta_weight_all_gather(model, "root", held_copies)
             and is_global_main_process()
         ):
             logger.info("    - Decoder units and root: all-gather sends only the weights changed since the last one")

@@ -55,6 +55,8 @@ class Case:
     # The tiny model's changes cost more than its dense gather, so the other cases lift the dense cutoff to reach the
     # delta path; this one keeps it and gathers dense every step.
     cutoff: bool = False
+    # "split": rank 1's memory budget frees every copy but the last to decide, rank 0 keeps all; "tight": every rank's does.
+    budget: str = ""
 
     @property
     def name(self) -> str:
@@ -70,6 +72,8 @@ CASES = [
     Case(dtype="float32"),
     Case(cutoff=True),
     Case(drop=True),
+    Case(budget="split"),
+    Case(budget="tight"),
 ]
 
 
@@ -96,8 +100,14 @@ def _train(case: Case, delta: bool, mesh) -> dict:
         comms.append(real(*args, **kwargs))
         return comms[-1]
 
+    tight = case.budget == "tight" or (case.budget == "split" and dist.get_rank() == 1)
+    # A rank whose GPU is "full": nothing allocated beyond the anchor fits, so only the last group to decide keeps.
+    budget = delta_weight_allgather.HeldCopyBudget(allocated=lambda: 1, capacity=0) if tight else None
     policy = mixed_precision_policy(dtype, fp32_reduce=False, cast_forward_inputs=True)
-    with patch.object(fsdp, "DeltaWeightAllGather", build):
+    with (
+        patch.object(fsdp, "DeltaWeightAllGather", build),
+        patch.object(fsdp, "HeldCopyBudget", lambda: budget or delta_weight_allgather.HeldCopyBudget()),
+    ):
         apply_fsdp2_per_layer(model, mesh, policy, False, IdentityParamSet())
     record = _steps(case, model, comms)
     record["stats"] = [comm.stats for comm in comms]
@@ -182,14 +192,47 @@ def test_every_gather_with_a_held_copy_sends_changes_only(runs, case):
     stats = _ok(runs[0][f"{case.name}|True"], case.name)["stats"]
     assert len(stats) == 3, "two decoder units of two layers and the root each get the gather"
     gathers = STEPS * (MICROBATCHES if case.window else 1)
-    for each in stats:
+    for index, each in enumerate(stats):
         if case.cutoff:
             assert each["dense"] == gathers and each["delta"] == 0, "changes that cost the dense bytes gather dense"
             continue
-        dense = 2 if case.drop and each is stats[0] else 1
-        assert each["dense"] == dense, "only the first gather, and one after a rank lost its copy, run dense"
+        dense = 2 if case.drop and index == 0 else 1
+        if case.budget:
+            # The root (lm_head) reduces last, at the backward's final callback, so it alone keeps its copy on a full
+            # rank; the units gather dense every step on every rank, since one rank freed them.
+            dense = 1 if index == 2 else gathers
+        assert each["dense"] == dense, f"group {index}: dense gathers"
         assert each["delta"] == gathers - dense
-        assert 0 < each["changed"] < each["elements"]
+        if each["delta"]:
+            assert 0 < each["changed"] < each["elements"]
+
+
+def test_a_full_rank_frees_while_its_peers_keep(runs):
+    kept = [_ok(rank_runs["budget=split|True"], "split")["stats"] for rank_runs in runs]
+    assert all(each["freed"] == 0 for each in kept[0]), "rank 0 has room for every copy"
+    assert [each["freed"] > 0 for each in kept[1]] == [True, True, False], "rank 1 frees all but the last to decide"
+
+
+def test_budget_counts_what_the_backward_still_allocates():
+    class Group:
+        def __init__(self, shard, held):
+            self.shard_bytes, self.held_bytes = shard, held
+
+    gib = 2**30
+    memory = iter([60 * gib, 58 * gib, 50 * gib])
+    budget = delta_weight_allgather.HeldCopyBudget(allocated=lambda: next(memory), capacity=80 * gib)
+    groups = [Group(gib, 8 * gib) for _ in range(3)]
+    budget.groups = groups
+    with patch.dict(os.environ, {delta_weight_allgather.DELTA_WEIGHT_ALLGATHER_RESERVE_ENV: "8"}):
+        # Limit max(60, 80 - 8) = 72 GiB. First: 60 + 2 shards + 2 x 8 held = 78 > 72, freed. Second: 58 + 1 + 16 = 75,
+        # freed. Last: 50 + 0 = 50, kept.
+        assert [budget.keep(group) for group in groups] == [False, False, True]
+        budget.start_step()
+        memory = iter([90 * gib, 89 * gib, 91 * gib])
+        budget.allocated = lambda: next(memory)
+        # Above capacity less the reserve the anchor (the dense run's level then) is the limit, which even the last
+        # group's copy would pass.
+        assert [budget.keep(group) for group in groups] == [False, False, False]
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])

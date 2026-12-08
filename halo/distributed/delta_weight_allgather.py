@@ -4,7 +4,9 @@ Every rank keeps its last gathered copy of a ZeRO-2 group (the storage FSDP2 fre
 needs from each rank only the elements of its shard that differ bitwise from that copy: a bitmap and the changed
 values. Each rank rebuilds the others' shards from its own copy, so the gathered weights are bit for bit what a dense
 gather gives. A bf16 AdamW step with stochastic rounding changes about a sixth to a quarter of the weights at lr 1e-5.
-A group with no held copy (the first gather), or whose changes would cost about as much, gathers dense."""
+A group with no held copy (the first gather), or whose changes would cost about as much, gathers dense. Keeping copies
+past the backward is held to a memory budget (:class:`HeldCopyBudget`), so a run never outgrows the dense one where the
+GPU is nearly full."""
 
 from __future__ import annotations
 
@@ -14,7 +16,7 @@ import torch
 import torch.distributed as dist
 from torch.distributed.fsdp._fully_shard._fsdp_api import AllGather
 
-from halo.env import env_flag
+from halo.env import env_flag, env_float
 from halo.hardware import is_consumer_blackwell_gpu
 from halo.kernels.bitmask_delta import (
     apply_changed,
@@ -31,6 +33,7 @@ DELTA_WEIGHT_ALLGATHER_ENV = "HALO_DELTA_WEIGHT_ALLGATHER"
 # A delta gather whose bytes reach this fraction of the dense gather's runs dense instead.
 DENSE_FRACTION = 0.9
 _LOGGED_GATHERS = {1, 2, 3, 5, 10, 20, 50, 100}
+DELTA_WEIGHT_ALLGATHER_RESERVE_ENV = "HALO_DELTA_WEIGHT_ALLGATHER_RESERVE_GIB"
 
 
 def delta_weight_all_gather_enabled() -> bool:
@@ -53,31 +56,74 @@ def supports_delta_weight_all_gather(fsdp_params: list) -> bool:
     )
 
 
-def _keep_gathered_storage(fsdp_param) -> None:
-    """Reshard re-registers the sharded parameter but keeps the gathered buffer, which the next gather diffs against;
-    ZeRO-2 holds it through every forward and backward anyway."""
-    fsdp_param.free_unsharded_param = lambda: None
+def delta_weight_all_gather_reserve_gib() -> float:
+    """GiB of the GPU held copies never eat into, for the caching allocator's slack."""
+    return env_float(DELTA_WEIGHT_ALLGATHER_RESERVE_ENV, 8.0)
+
+
+class HeldCopyBudget:
+    """Which groups keep their gathered copy at their post-backward reshard. A copy kept costs its bytes over a dense
+    run until the next gather, so a group keeps it only while this rank's allocated memory, plus what the rest of the
+    backward still allocates (the remaining groups' gradient shards and one group's unsharded gradient twice over), stays
+    within the larger of two limits: the allocation when the step's first group decided, before any copy was kept (the
+    dense run's level then, at most its peak), and the GPU's capacity less a reserve. Where the GPU is nearly full the
+    first limit holds the run to the dense one's memory; elsewhere every copy fits. Decisions are rank-local: a rank that
+    frees a copy makes the whole group gather dense next (see :meth:`DeltaWeightAllGather._held`)."""
+
+    def __init__(self, allocated=None, capacity: int | None = None):
+        self.allocated = allocated if allocated is not None else torch.cuda.memory_allocated
+        self.capacity = capacity
+        self.groups: list[DeltaWeightAllGather] = []
+        self.anchor: int | None = None
+        self.decided: set[int] = set()
+
+    def start_step(self) -> None:
+        self.anchor = None
+        self.decided.clear()
+
+    def keep(self, comm: DeltaWeightAllGather) -> bool:
+        if self.capacity is None and not torch.cuda.is_available():
+            return True
+        now = self.allocated()
+        if self.anchor is None:
+            self.anchor = now
+        self.decided.add(id(comm))
+        rest = [other for other in self.groups if id(other) not in self.decided]
+        coming = sum(other.shard_bytes for other in rest) + 2 * max((other.held_bytes for other in rest), default=0)
+        capacity = self.capacity if self.capacity is not None else torch.cuda.mem_get_info()[1]
+        limit = max(self.anchor, capacity - int(delta_weight_all_gather_reserve_gib() * 2**30))
+        return now + coming <= limit
 
 
 class DeltaWeightAllGather(AllGather):
     """One ZeRO-2 group's all-gather: dense the first time, then each rank's changed elements against the held copy."""
 
-    def __init__(self, fsdp_params: list, name: str):
+    def __init__(self, fsdp_params: list, name: str, budget: HeldCopyBudget):
         self.fsdp_params = fsdp_params
         self.name = name
+        self.budget = budget
+        budget.groups.append(self)
         self.armed = False
         self.supported: bool | None = None  # resolved at the first gather, once FSDP2 has set the dtypes
-        self.stats = {"dense": 0, "delta": 0, "changed": 0, "elements": 0}
+        self.held_bytes = 0
+        self.shard_bytes = 0
+        self._keeping: bool | None = None  # this reshard's decision, made at its first parameter
+        self._freed = 0
+        self.stats = {"dense": 0, "delta": 0, "changed": 0, "elements": 0, "kept": 0, "freed": 0}
 
     def allocate(self, size, *, dtype, device):
         return torch.empty(*size, dtype=dtype, device=device)
 
     def __call__(self, output_tensor, input_tensor, group, async_op=False):
+        self.budget.start_step()
         if self.supported is None:
             self.supported = supports_delta_weight_all_gather(self.fsdp_params)
             if self.supported:
+                world, itemsize = group.size(), input_tensor.element_size()
+                self.shard_bytes = input_tensor.numel() * itemsize
+                self.held_bytes = world * self.shard_bytes
                 for fsdp_param in self.fsdp_params:
-                    _keep_gathered_storage(fsdp_param)
+                    self._hold_at_reshard(fsdp_param)
         if not self.supported:
             return self._dense(output_tensor, input_tensor, group)
         world, rank = group.size(), group.rank()
@@ -146,6 +192,22 @@ class DeltaWeightAllGather(AllGather):
             ):
                 apply_changed(buf.view(world, size)[source], b, slot, src_values, dst)
         return None
+
+    def _hold_at_reshard(self, fsdp_param) -> None:
+        """Reshard re-registers the sharded parameter and, unless the budget says no, keeps the gathered buffer."""
+        free = fsdp_param.free_unsharded_param
+
+        def free_unless_kept() -> None:
+            if self._keeping is None:
+                self._keeping = self.budget.keep(self)
+                self.stats["kept" if self._keeping else "freed"] += 1
+            if not self._keeping:
+                free()
+            self._freed += 1
+            if self._freed == len(self.fsdp_params):
+                self._keeping, self._freed = None, 0
+
+        fsdp_param.free_unsharded_param = free_unless_kept
 
     def _held(self, world: int, sizes: list[int], input_tensor: torch.Tensor) -> list[torch.Tensor] | None:
         """The buffers the last gather filled, or None when this rank has none to diff against: a parameter re-created
