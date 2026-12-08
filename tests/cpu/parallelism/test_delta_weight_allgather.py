@@ -102,7 +102,9 @@ def _train(case: Case, delta: bool, mesh) -> dict:
 
     tight = case.budget == "tight" or (case.budget == "split" and dist.get_rank() == 1)
     # A rank whose GPU is "full": nothing allocated beyond the anchor fits, so only the last group to decide keeps.
-    budget = delta_weight_allgather.HeldCopyBudget(allocated=lambda: 1, capacity=0) if tight else None
+    budget = (
+        delta_weight_allgather.HeldCopyBudget(allocated=lambda: 1, reserved=lambda: 1, capacity=0) if tight else None
+    )
     policy = mixed_precision_policy(dtype, fp32_reduce=False, cast_forward_inputs=True)
     with (
         patch.object(fsdp, "DeltaWeightAllGather", build),
@@ -219,20 +221,27 @@ def test_budget_counts_what_the_backward_still_allocates():
             self.shard_bytes, self.held_bytes = shard, held
 
     gib = 2**30
-    memory = iter([60 * gib, 58 * gib, 50 * gib])
-    budget = delta_weight_allgather.HeldCopyBudget(allocated=lambda: next(memory), capacity=80 * gib)
     groups = [Group(gib, 8 * gib) for _ in range(3)]
-    budget.groups = groups
+
+    def decide(allocated, reserved):
+        allocated, reserved = iter(allocated), iter(reserved)
+        budget = delta_weight_allgather.HeldCopyBudget(
+            allocated=lambda: next(allocated) * gib, reserved=lambda: next(reserved) * gib, capacity=96 * gib
+        )
+        budget.groups = groups
+        return [budget.keep(group) for group in groups]
+
     with patch.dict(os.environ, {delta_weight_allgather.DELTA_WEIGHT_ALLGATHER_RESERVE_ENV: "8"}):
-        # Limit max(60, 80 - 8) = 72 GiB. First: 60 + 2 shards + 2 x 8 held = 78 > 72, freed. Second: 58 + 1 + 16 = 75,
-        # freed. Last: 50 + 0 = 50, kept.
-        assert [budget.keep(group) for group in groups] == [False, False, True]
-        budget.start_step()
-        memory = iter([90 * gib, 89 * gib, 91 * gib])
-        budget.allocated = lambda: next(memory)
-        # Above capacity less the reserve the anchor (the dense run's level then) is the limit, which even the last
-        # group's copy would pass.
-        assert [budget.keep(group) for group in groups] == [False, False, False]
+        # Room is 96 - 8 = 88 GiB of reserved memory; coming is 18, 17, then 0 GiB.
+        # Free room: reserved 60 + 18 <= 88, 61 + 17 <= 88, 62 <= 88: every copy kept.
+        assert decide([55, 56, 57], [60, 61, 62]) == [True, True, True]
+        # Reserved well above allocated (fragmentation): 75 + 18 and 76 + 17 pass the room; only the last copy fits.
+        assert decide([55, 56, 57], [75, 76, 77]) == [False, False, True]
+        # Near full, the dense level decides: the anchor is the first allocation, 80; 80 + 18 and 79 + 17 pass it,
+        # 70 + 0 does not.
+        assert decide([80, 79, 70], [90, 90, 90]) == [False, False, True]
+        # Above the anchor and out of room: nothing kept.
+        assert decide([80, 79, 81], [90, 90, 90]) == [False, False, False]
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
