@@ -1,0 +1,274 @@
+"""Expert weight gradients summed on the rank that owns each expert's shard (``HALO_EXPERT_GRAD_ALL_TO_ALL``).
+
+Under ``fsdp_shard_ep1_experts`` each rank holds whole experts of a bank (rows on dim 0), yet the dense path makes
+every rank compute every expert's weight gradient from its own rows and reduce-scatters the full banks. With few rows
+per rank, the rows themselves are far smaller: each rank sends the GEMM operands of the rows routed to another owner's
+experts (the expert input, the gate and up output gradients, the GLU output and the expert output gradient), and the
+owner computes its experts' gradients over every rank's rows in one fp32-accumulated GEMM. The value equals the dense
+sum up to rounding order. A layer whose rows would cost more than the dense reduce-scatter keeps the dense path; the
+choice is read off counts every rank gathers in the forward, so it is rank-uniform and costs no host sync."""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass, field
+
+import torch
+import torch.distributed as dist
+import torch.nn as nn
+from torch.distributed.fsdp._fully_shard._fsdp_param import FSDPParam
+
+from halo.env import env_flag, env_float
+from halo.hardware import is_consumer_blackwell_gpu
+from halo.kernels.grouped_mm import grouped_mm_grads
+from halo.runtime.ranks import is_global_main_process
+
+logger = logging.getLogger(__name__)
+
+EXPERT_GRAD_ALL_TO_ALL_ENV = "HALO_EXPERT_GRAD_ALL_TO_ALL"
+# A layer whose busiest rank would move more than this fraction of the dense reduce-scatter's bytes reduces densely.
+EXPERT_GRAD_ALL_TO_ALL_MAX_FRACTION_ENV = "HALO_EXPERT_GRAD_ALL_TO_ALL_MAX_FRACTION"
+# Values per routed row: the expert input, gate and up output gradients, GLU output and expert output gradient.
+ROW_OPERANDS = 5
+_LOGGED_STEPS = {1, 2, 3, 10, 100}
+
+
+def expert_grad_all_to_all_enabled() -> bool:
+    """On by default on SM12x (RTX PRO 6000), whose GPUs share only PCIe."""
+    return env_flag(EXPERT_GRAD_ALL_TO_ALL_ENV, is_consumer_blackwell_gpu())
+
+
+@dataclass
+class ExpertGradOwners:
+    """One MoE layer's sharded gate, up and down banks and the group their owners exchange rows over."""
+
+    params: tuple[FSDPParam, FSDPParam, FSDPParam]  # gate [E, H, I], up [E, H, I], down [E, I, H]
+    group: dist.ProcessGroup
+    stream: torch.cuda.Stream
+    stats: dict = field(default_factory=lambda: {"routed": 0, "dense": 0})
+
+    @property
+    def world(self) -> int:
+        return self.group.size()
+
+    @property
+    def rank(self) -> int:
+        return self.group.rank()
+
+    @property
+    def experts(self) -> int:
+        return self.params[0].sharded_param.shape[0]
+
+    @property
+    def experts_per_owner(self) -> int:
+        return self.experts // self.world
+
+    def gather_counts(self, offs: torch.Tensor) -> RoutedCounts:
+        """COLLECTIVE: every rank's per-expert row counts, from its sort's int32 group ends ``offs`` ``[E]``, copied
+        to the host behind an event so the backward reads them without a sync."""
+        counts = torch.diff(offs.to(torch.int32), prepend=offs.new_zeros(1, dtype=torch.int32))
+        gathered = counts.new_empty(self.world, counts.numel())
+        self.stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(self.stream):
+            dist.all_gather_into_tensor(gathered, counts, group=self.group)
+            host = torch.empty(gathered.shape, dtype=gathered.dtype, pin_memory=True)
+            host.copy_(gathered, non_blocking=True)
+            ready = torch.cuda.Event()
+            ready.record()
+        gathered.record_stream(self.stream)
+        return RoutedCounts(host=host, ready=ready)
+
+
+@dataclass
+class RoutedCounts:
+    host: torch.Tensor  # [world, E] int32, pinned
+    ready: torch.cuda.Event
+
+    def table(self) -> list[list[int]]:
+        self.ready.synchronize()
+        return self.host.tolist()
+
+
+class ExpertGradSink:
+    """Takes a layer's expert weight-gradient operands in backward and returns where the owners compute them; the
+    autograd Functions call :meth:`routes` first and compute their own weight gradients when it is False."""
+
+    def __init__(self, owners: ExpertGradOwners, counts: RoutedCounts):
+        self.owners = owners
+        self.counts = counts
+        self._plan: _Plan | None = None
+        self._routed: bool | None = None
+
+    def routes(self) -> bool:
+        if self._routed is None:
+            table = self.counts.table()
+            self._plan = _Plan.build(table, self.owners.rank, self.owners.world, self.owners.experts_per_owner)
+            hidden = self.owners.params[0].sharded_param.shape[1]
+            inter = self.owners.params[0].sharded_param.shape[2]
+            dense_bytes = 3 * self.owners.experts * hidden * inter * (self.owners.world - 1) / self.owners.world
+            row_bytes = ROW_OPERANDS * max(hidden, inter)
+            busiest = max(self._plan.max_sent, self._plan.max_received) * row_bytes
+            self._routed = busiest <= env_float(EXPERT_GRAD_ALL_TO_ALL_MAX_FRACTION_ENV, 0.5) * dense_bytes
+            self.owners.stats["routed" if self._routed else "dense"] += 1
+        return self._routed
+
+    def take_down(self, gated: torch.Tensor, grad_expert: torch.Tensor) -> None:
+        """The down bank's operands, rows sorted by expert: ``gated`` ``[R, I]`` and ``grad_expert`` ``[R, H]``."""
+        received = self._exchange((gated, grad_expert))
+        self._owner_grad(2, *received)
+
+    def take_gate_up(self, tokens: torch.Tensor, grad_gate: torch.Tensor, grad_up: torch.Tensor) -> None:
+        """The gate and up banks' operands, rows sorted by expert: ``tokens`` ``[R, H]`` and two ``[R, I]``."""
+        tokens_in, grad_gate_in, grad_up_in = self._exchange((tokens, grad_gate, grad_up))
+        self._owner_grad(0, tokens_in, grad_gate_in)
+        self._owner_grad(1, tokens_in, grad_up_in)
+
+    def _exchange(self, operands: tuple[torch.Tensor, ...]) -> list[torch.Tensor]:
+        """COLLECTIVE: all-to-all of each operand's rows to their experts' owners, received in expert-major order."""
+        plan, owners = self._plan, self.owners
+        stream = owners.stream
+        stream.wait_stream(torch.cuda.current_stream())
+        received = []
+        with torch.cuda.stream(stream):
+            for operand in operands:
+                operand = operand.contiguous()
+                operand.record_stream(stream)
+                out = operand.new_empty(plan.received, operand.shape[1])
+                dist.all_to_all_single(out, operand, plan.recv_splits, plan.send_splits, group=owners.group)
+                received.append(out.index_select(0, plan.order(out.device)))
+        return received
+
+    def _owner_grad(self, bank: int, rows: torch.Tensor, grad_rows: torch.Tensor) -> None:
+        """The owner's bank gradient over every rank's rows, divided by the world size as FSDP2's AVG divides it."""
+        owners, plan = self.owners, self._plan
+        fsdp_param = owners.params[bank]
+        local = fsdp_param.sharded_param._local_tensor
+        main = torch.cuda.current_stream(rows.device)
+        with torch.cuda.stream(owners.stream):
+            _, grad = grouped_mm_grads(rows, local, grad_rows, plan.offsets(rows.device), False, True)
+            grad.mul_(1.0 / owners.world)
+            sharded = fsdp_param.sharded_param
+            if sharded.grad is None:
+                grad.record_stream(main)
+                sharded.grad = fsdp_param.to_sharded_dtensor(grad)
+            else:
+                sharded.grad._local_tensor.add_(grad)
+        _queue_stream_join(owners.stream)
+
+
+_joins_queued: set[int] = set()
+
+
+def _queue_stream_join(stream: torch.cuda.Stream) -> None:
+    """Once per backward: make the default stream wait for ``stream`` before anything reads a gradient. Outside a
+    backward the caller joins the stream itself."""
+    key = id(stream)
+    if key in _joins_queued or torch._C._current_graph_task_id() == -1:
+        return
+    _joins_queued.add(key)
+
+    def join() -> None:
+        _joins_queued.discard(key)
+        torch.cuda.current_stream().wait_stream(stream)
+
+    torch.autograd.Variable._execution_engine.queue_callback(join)
+
+
+@dataclass
+class _Plan:
+    """This rank's all-to-all splits and the expert-major order of what it receives."""
+
+    send_splits: list[int]
+    recv_splits: list[int]
+    received: int
+    max_sent: int
+    max_received: int
+    order_index: list[int]
+    expert_rows: list[int]
+    _order: torch.Tensor | None = None
+    _offsets: torch.Tensor | None = None
+
+    @classmethod
+    def build(cls, table: list[list[int]], rank: int, world: int, per_owner: int) -> _Plan:
+        def owner_rows(src: int, dst: int) -> list[int]:
+            return table[src][dst * per_owner : (dst + 1) * per_owner]
+
+        sent = [[sum(owner_rows(src, dst)) for dst in range(world)] for src in range(world)]
+        send_splits = sent[rank]
+        recv_splits = [sent[src][rank] for src in range(world)]
+        # Received rows arrive source-major, each source's in expert order; the GEMM wants them expert-major.
+        starts, start = [], 0
+        for src in range(world):
+            starts.append(start)
+            start += recv_splits[src]
+        order: list[int] = []
+        expert_rows = []
+        for local in range(per_owner):
+            total = 0
+            for src in range(world):
+                rows = owner_rows(src, rank)
+                begin = starts[src] + sum(rows[:local])
+                order.extend(range(begin, begin + rows[local]))
+                total += rows[local]
+            expert_rows.append(total)
+        return cls(
+            send_splits=send_splits,
+            recv_splits=recv_splits,
+            received=sum(recv_splits),
+            max_sent=max(sum(row) - row[src] for src, row in enumerate(sent)),
+            max_received=max(sum(sent[src][dst] for src in range(world) if src != dst) for dst in range(world)),
+            order_index=order,
+            expert_rows=expert_rows,
+        )
+
+    def order(self, device: torch.device) -> torch.Tensor:
+        if self._order is None:
+            self._order = torch.tensor(self.order_index, dtype=torch.long).to(device, non_blocking=True)
+        return self._order
+
+    def offsets(self, device: torch.device) -> torch.Tensor:
+        if self._offsets is None:
+            ends = torch.tensor(self.expert_rows, dtype=torch.int32).cumsum(0, dtype=torch.int32)
+            self._offsets = ends.to(device, non_blocking=True)
+        return self._offsets
+
+
+def install_expert_grad_all_to_all(groups: list, ranks: list[int]) -> int:
+    """COLLECTIVE (creates one process group): give every MoE layer that declares ``expert_grad_bank_attrs`` and
+    whose banks FSDP2 shards whole experts per rank its :class:`ExpertGradOwners`; returns how many layers took it."""
+    by_module: dict[int, dict[str, FSDPParam]] = {}
+    modules: dict[int, nn.Module] = {}
+    for group in groups:
+        for fsdp_param in group.fsdp_params:
+            info = fsdp_param._module_info
+            if getattr(info.module, "expert_grad_bank_attrs", None) is None:
+                continue
+            by_module.setdefault(id(info.module), {})[info.param_name] = fsdp_param
+            modules[id(info.module)] = info.module
+    if not modules:
+        return 0
+    group = dist.new_group(ranks)
+    stream = torch.cuda.Stream()
+    installed = 0
+    for key, module in modules.items():
+        params = by_module[key]
+        attrs = module.expert_grad_bank_attrs()
+        if attrs is None or any(attr not in params for attr in attrs):
+            continue
+        banks = tuple(params[attr] for attr in attrs)
+        world = len(ranks)
+        experts = banks[0].sharded_param.shape[0]  # the DTensor's global shape
+        if experts % world or any(
+            bank.fsdp_placement.dim != 0
+            or bank.is_dtensor
+            or bank.sharded_param.shape[0] != experts
+            or bank.padded_sharded_param_size[0] * world != experts
+            or bank.sharded_param.dtype != torch.bfloat16
+            for bank in banks
+        ):
+            continue
+        module.expert_grad_owners = ExpertGradOwners(params=banks, group=group, stream=stream)
+        installed += 1
+    if installed and is_global_main_process():
+        logger.info(f"    - {installed} MoE layer(s): expert weight gradients summed on their owners over all-to-all")
+    return installed

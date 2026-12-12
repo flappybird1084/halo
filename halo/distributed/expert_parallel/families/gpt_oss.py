@@ -6,6 +6,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from halo.distributed.expert_grad_all_to_all import ExpertGradOwners, ExpertGradSink
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
 from halo.kernels import expert_ffn_sm120
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
@@ -33,6 +34,8 @@ class EPGptOssMoELayer(EPMoELayerBase):
     SCORED_ROWS_ONLY_AS_LAST_LAYER = True
 
     _ROUTER_ATTR = "router"
+    # Set by install_expert_grad_all_to_all once FSDP2 shards whole experts of each bank per rank.
+    expert_grad_owners: ExpertGradOwners | None = None
 
     def _adopt_expert_compute(self, original_layer: nn.Module, experts: nn.Module) -> None:
         """GptOss latches its own interleaved clamped-SwiGLU combine instead of an activation. ``alpha`` and ``limit``
@@ -210,6 +213,31 @@ class EPGptOssMoELayer(EPMoELayerBase):
         if biases and (self._lowp is None or not self._lowp.enabled) and supports_sm120_kernel(device, dtype):
             warm_grouped_bias_grad(self.experts_per_rank, {bias.shape[-1] for bias in biases}, device, dtype)
 
+    def expert_grad_bank_attrs(self) -> tuple[str, str, str] | None:
+        """The gate, up and down banks whose weight gradients an owner can sum from routed rows: the plain bf16
+        grouped banks at ``ep_size`` 1 without expert TP, adapters or low-precision compute."""
+        if not (self._use_grouped_mm and self.ep_size == 1 and self.expert_tp_size == 1):
+            return None
+        if (self._lowp is not None and self._lowp.enabled) or self._expert_adapters_enabled:
+            return None
+        return (*self._deinterleaved_gate_up_attrs(), "down_proj")
+
+    def _expert_grad_sink(self, offs: torch.Tensor) -> ExpertGradSink | None:
+        """COLLECTIVE where installed: the sink of this pass's expert weight gradients. The counts are gathered in the
+        original pass and kept in the recompute scope, so the recompute and the backward read them without a sync."""
+        owners = self.expert_grad_owners
+        if owners is None or not self.training:
+            return None
+        scope = active_recompute_scope()
+        if scope is None:
+            return ExpertGradSink(owners, owners.gather_counts(offs)) if torch.is_grad_enabled() else None
+        if not scope.grad_enabled:
+            return None
+        slot = scope.slot(self, "expert_grad_counts")
+        if not scope.is_recompute:
+            slot["counts"] = owners.gather_counts(offs)
+        return ExpertGradSink(owners, slot["counts"]) if torch.is_grad_enabled() else None
+
     def _grouped_expert_ffn(
         self,
         sorted_tokens: torch.Tensor,
@@ -219,15 +247,25 @@ class EPGptOssMoELayer(EPMoELayerBase):
     ) -> torch.Tensor:
         """Three grouped GEMM calls (gate, up, down) with de-interleaved weights, each plus its expert bias."""
         gate_attr, up_attr = self._deinterleaved_gate_up_attrs()
-        gated = self._fused_gate_up_glu(sorted_tokens, gate_attr, up_attr, offs, output_dtype)
+        sink = self._expert_grad_sink(offs)
+        gated = self._fused_gate_up_glu(sorted_tokens, gate_attr, up_attr, offs, output_dtype, sink)
         if gated is None:
+            sink = None
             gate = self._grouped_proj_with_bias(sorted_tokens, gate_attr, offs, output_dtype, sorted_expert_ids)
             up = self._grouped_proj_with_bias(sorted_tokens, up_attr, offs, output_dtype, sorted_expert_ids)
             gated = self._gptoss_glu(gate, up)
-        return self._grouped_proj_with_bias(gated.to(output_dtype), "down_proj", offs, output_dtype, sorted_expert_ids)
+        return self._grouped_proj_with_bias(
+            gated.to(output_dtype), "down_proj", offs, output_dtype, sorted_expert_ids, sink
+        )
 
     def _fused_gate_up_glu(
-        self, x: torch.Tensor, gate_attr: str, up_attr: str, offs: torch.Tensor, out_dtype: torch.dtype
+        self,
+        x: torch.Tensor,
+        gate_attr: str,
+        up_attr: str,
+        offs: torch.Tensor,
+        out_dtype: torch.dtype,
+        sink: ExpertGradSink | None = None,
     ) -> torch.Tensor | None:
         """Both projections and the GLU in one SM120 kernel, bit for bit the three-launch path; ``None`` where that
         path's bias epilogue or fused GLU would not serve."""
@@ -240,10 +278,18 @@ class EPGptOssMoELayer(EPMoELayerBase):
         if not runs_sm120_kernel(x, gate_w, offs):
             return None
         gate_bias, up_bias = (bias.to(out_dtype) for bias in biases)
-        return grouped_gate_up_glu_with_bias(x, gate_w, up_w, gate_bias, up_bias, self._gptoss_glu, offs=offs)
+        return grouped_gate_up_glu_with_bias(
+            x, gate_w, up_w, gate_bias, up_bias, self._gptoss_glu, offs=offs, sink=sink
+        )
 
     def _grouped_proj_with_bias(
-        self, x: torch.Tensor, weight_attr: str, offs: torch.Tensor, out_dtype: torch.dtype, eids: torch.Tensor
+        self,
+        x: torch.Tensor,
+        weight_attr: str,
+        offs: torch.Tensor,
+        out_dtype: torch.dtype,
+        eids: torch.Tensor,
+        sink: ExpertGradSink | None = None,
     ) -> torch.Tensor:
         bias = getattr(self, f"{weight_attr}_bias", None)
         weight = getattr(self, weight_attr).to(out_dtype)
@@ -252,7 +298,7 @@ class EPGptOssMoELayer(EPMoELayerBase):
         )
         if bias is not None and plain_bf16 and runs_sm120_kernel(x, weight, offs):
             # One kernel adds the bias in its epilogue: no [T, N] bias gather and add per projection.
-            return grouped_mm_with_bias(x, weight, bias.to(out_dtype), offs=offs)
+            return grouped_mm_with_bias(x, weight, bias.to(out_dtype), offs=offs, sink=sink)
         out = self._expert_proj(x, weight_attr, offs, out_dtype)
         # MoEExpertBiasGather's backward is an atomic-free GEMM: index_add's value, no bf16 atomic.
         return out if bias is None else out + MoEExpertBiasGather.apply(bias, eids)
