@@ -1,8 +1,8 @@
 """FSDP2 all-gather that sends only the weights that changed since the last gather (``HALO_DELTA_WEIGHT_ALLGATHER``).
 
 Every rank keeps its last gathered copy of a ZeRO-2 group (the storage FSDP2 frees at reshard), so the next gather
-needs from each rank only the elements of its shard that differ bitwise from that copy: a bitmap and the changed
-values. Each rank rebuilds the others' shards from its own copy, so the gathered weights are bit for bit what a dense
+needs from each rank only the elements of its shard that differ bitwise from that copy: a bitmap and the changes,
+one byte each (the step of the bit pattern), with a whole value for a step past one byte. Each rank rebuilds the others' shards from its own copy, so the gathered weights are bit for bit what a dense
 gather gives. A bf16 AdamW step with stochastic rounding changes about a sixth to a quarter of the weights at lr 1e-5.
 A group with no held copy (the first gather), or whose changes would cost about as much, gathers dense. Keeping copies
 past the backward is held to a memory budget (:class:`HeldCopyBudget`), so a run never outgrows the dense one where the
@@ -21,7 +21,7 @@ from halo.hardware import is_consumer_blackwell_gpu
 from halo.kernels.bitmask_delta import (
     apply_changed,
     bitmap_bytes,
-    block_offsets,
+    block_slots,
     changed_bits,
     pack_changed,
 )
@@ -101,6 +101,11 @@ class HeldCopyBudget:
         return now + coming <= self.anchor or self.reserved() + coming <= room
 
 
+def _escape_base(totals: list[list[int]]) -> int:
+    """Byte where a rank's escaped values start: after all its change bytes, 16-aligned."""
+    return -(-sum(changed for changed, _ in totals) // 16) * 16
+
+
 class DeltaWeightAllGather(AllGather):
     """One ZeRO-2 group's all-gather: dense the first time, then each rank's changed elements against the held copy."""
 
@@ -115,7 +120,7 @@ class DeltaWeightAllGather(AllGather):
         self.shard_bytes = 0
         self._keeping: bool | None = None  # this reshard's decision, made at its first parameter
         self._freed = 0
-        self.stats = {"dense": 0, "delta": 0, "changed": 0, "elements": 0, "kept": 0, "freed": 0}
+        self.stats = {"dense": 0, "delta": 0, "sent": 0, "dense_bytes": 0, "kept": 0, "freed": 0}
 
     def allocate(self, size, *, dtype, device):
         return torch.empty(*size, dtype=dtype, device=device)
@@ -144,35 +149,39 @@ class DeltaWeightAllGather(AllGather):
         bits = torch.empty(sum(bit_sizes), dtype=torch.uint8, device=input_tensor.device)
         offsets = []
         if held is None:
-            local = torch.full((len(sizes),), -1, dtype=torch.int64, device=input_tensor.device)
+            local = torch.full((len(sizes), 2), -1, dtype=torch.int64, device=input_tensor.device)
         else:
             totals = []
             for buf, size, n, b in zip(held, sizes, input_tensor.split(sizes), bits.split(bit_sizes), strict=True):
-                counts = changed_bits(buf.view(world, size)[rank], n, b)
-                offsets.append(block_offsets(counts))
-                totals.append(counts.sum(dtype=torch.int64))
+                slots, total = block_slots(changed_bits(buf.view(world, size)[rank], n, b))
+                offsets.append(slots)
+                totals.append(total)
             local = torch.stack(totals)
-        every = torch.empty(world * len(sizes), dtype=torch.int64, device=local.device)
-        dist.all_gather_into_tensor(every, local, group=group)
-        counts = every.view(world, len(sizes)).tolist()
-        if any(count < 0 for row in counts for count in row):
+        every = torch.empty(world * len(sizes) * 2, dtype=torch.int64, device=local.device)
+        dist.all_gather_into_tensor(every, local.view(-1), group=group)
+        counts = every.view(world, len(sizes), 2).tolist()
+        if any(count < 0 for row in counts for pair in row for count in pair):
             return self._dense(output_tensor, input_tensor, group)
         itemsize = input_tensor.element_size()
-        most = max(sum(row) for row in counts)
-        # Payload: the bitmaps, each block's first slot in the values (so a receiver needs no scan), the values.
-        blocks = sum(offs.numel() for offs in offsets)
-        head = bits.numel() + 8 * blocks
-        send_bytes = -(-(head + most * itemsize) // 16) * 16  # each rank's block starts aligned for its int64 slots
+        # Payload: the bitmaps, each block's first change byte and first escaped value (so a receiver needs no scan),
+        # every change byte, then the escaped values.
+        blocks = sum(offs.shape[0] for offs in offsets)
+        head = bits.numel() + 16 * blocks
+
+        most = max(_escape_base(row) + itemsize * sum(pair[1] for pair in row) for row in counts)
+        send_bytes = -(-(head + most) // 16) * 16  # each rank's block starts aligned for its int64 slots
         if send_bytes >= DENSE_FRACTION * input_tensor.numel() * itemsize:
             return self._dense(output_tensor, input_tensor, group)
-        self._record(sum(map(sum, counts)), world * input_tensor.numel())
+        self._record(world * send_bytes, world * input_tensor.numel() * itemsize)
         send = torch.empty(send_bytes, dtype=torch.uint8, device=input_tensor.device)
         send[: bits.numel()] = bits
-        slots = send[bits.numel() : head].view(torch.int64)
-        values = send[head:].view(input_tensor.dtype)
-        block_sizes = [offs.numel() for offs in offsets]
-        start = 0
-        for n, b, offs, slot, count in zip(
+        slots = send[bits.numel() : head].view(torch.int64).view(-1, 2)
+        values = send[head:]
+        block_sizes = [offs.shape[0] for offs in offsets]
+        narrow_start, escape_start = 0, _escape_base(counts[rank]) // itemsize
+        for buf, size, n, b, offs, slot, (changed, escaped) in zip(
+            held,
+            sizes,
             input_tensor.split(sizes),
             bits.split(bit_sizes),
             offsets,
@@ -180,9 +189,11 @@ class DeltaWeightAllGather(AllGather):
             counts[rank],
             strict=True,
         ):
-            torch.add(offs, start, out=slot)
-            pack_changed(n, b, slot, values)
-            start += count
+            torch.add(offs[:, 0], narrow_start, out=slot[:, 0])
+            torch.add(offs[:, 1], escape_start, out=slot[:, 1])
+            pack_changed(buf.view(world, size)[rank], n, b, slot, values)
+            narrow_start += changed
+            escape_start += escaped
         recv = torch.empty(world * send_bytes, dtype=torch.uint8, device=input_tensor.device)
         dist.all_gather_into_tensor(recv, send, group=group)
         out = output_tensor.view(world, -1)
@@ -191,8 +202,8 @@ class DeltaWeightAllGather(AllGather):
                 out[source].copy_(input_tensor)
                 continue
             block = recv[source * send_bytes : (source + 1) * send_bytes]
-            src_slots = block[bits.numel() : head].view(torch.int64).split(block_sizes)
-            src_values = block[head:].view(input_tensor.dtype)
+            src_slots = block[bits.numel() : head].view(torch.int64).view(-1, 2).split(block_sizes)
+            src_values = block[head:]
             for buf, size, b, slot, dst in zip(
                 held, sizes, block[: bits.numel()].split(bit_sizes), src_slots, out[source].split(sizes), strict=True
             ):
@@ -240,13 +251,13 @@ class DeltaWeightAllGather(AllGather):
         dist.all_gather_into_tensor(output_tensor, input_tensor, group=group)
         return None
 
-    def _record(self, changed: int, elements: int) -> None:
+    def _record(self, sent: int, dense: int) -> None:
         stats = self.stats
         stats["delta"] += 1
-        stats["changed"] += changed
-        stats["elements"] += elements
+        stats["sent"] += sent
+        stats["dense_bytes"] += dense
         if stats["delta"] in _LOGGED_GATHERS and is_global_main_process():
             logger.info(
-                f"Delta weight all-gather {self.name}: gather {stats['delta']}, {changed / elements:.1%} of weights "
-                f"changed ({stats['changed'] / stats['elements']:.1%} over all delta gathers)"
+                f"Delta weight all-gather {self.name}: gather {stats['delta']} moved {sent / dense:.1%} of the dense "
+                f"bytes ({stats['sent'] / stats['dense_bytes']:.1%} over all delta gathers)"
             )

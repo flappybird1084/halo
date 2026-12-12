@@ -30,7 +30,7 @@ from halo.distributed.fsdp import (
 from halo.kernels.bitmask_delta import (
     apply_changed,
     bitmap_bytes,
-    block_offsets,
+    block_slots,
     changed_bits,
     pack_changed,
 )
@@ -206,7 +206,7 @@ def test_every_gather_with_a_held_copy_sends_changes_only(runs, case):
         assert each["dense"] == dense, f"group {index}: dense gathers"
         assert each["delta"] == gathers - dense
         if each["delta"]:
-            assert 0 < each["changed"] < each["elements"]
+            assert each["sent"] > 0 and each["dense_bytes"] > 0
 
 
 def test_a_full_rank_frees_while_its_peers_keep(runs):
@@ -250,18 +250,25 @@ def test_bitmap_codec_round_trips(dtype, n):
     generator = torch.Generator().manual_seed(n)
     old = torch.randn(n, generator=generator).to(dtype)
     new = old.clone()
+    as_int = torch.int16 if dtype.itemsize == 2 else torch.int32
+    # One-step changes, and a large jump at both ends that must escape to its whole value.
     picked = torch.rand(n, generator=generator) < 0.3
-    new[picked] += 1.0
+    new.view(as_int)[picked] += 1
+    new[0] = old[0] + 1000.0
+    new[-1] = old[-1] + 1000.0
     bits = torch.empty(bitmap_bytes(n), dtype=torch.uint8)
-    counts = changed_bits(old, new, bits)
-    changed = old.view(torch.int16 if dtype.itemsize == 2 else torch.int32) != new.view(
-        torch.int16 if dtype.itemsize == 2 else torch.int32
-    )
-    assert int(counts.sum()) == int(changed.sum())
-    values = torch.zeros(n, dtype=dtype)
-    pack_changed(new, bits, block_offsets(counts), values)
+    stats = changed_bits(old, new, bits)
+    changed = old.view(as_int) != new.view(as_int)
+    slots, (changes, escapes) = block_slots(stats)
+    assert int(changes) == int(changed.sum())
+    assert int(escapes) == (1 if n == 1 else 2)
+    # The escaped values start after every change byte, as the gather lays them out.
+    base = -(-int(changes) // 16) * 16
+    payload = torch.zeros(base + dtype.itemsize * int(escapes), dtype=torch.uint8)
+    slots[:, 1] += base // dtype.itemsize
+    pack_changed(old, new, bits, slots, payload)
     out = torch.empty_like(old)
-    apply_changed(old, bits, block_offsets(counts), values, out)
+    apply_changed(old, bits, slots, payload, out)
     assert torch.equal(out.view(torch.uint8), new.view(torch.uint8))
 
 
