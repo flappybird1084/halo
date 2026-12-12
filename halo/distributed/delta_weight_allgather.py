@@ -17,7 +17,7 @@ import torch.distributed as dist
 from torch.distributed.fsdp._fully_shard import _fsdp_param_group
 from torch.distributed.fsdp._fully_shard._fsdp_api import AllGather
 
-from halo.env import env_flag, env_float
+from halo.env import env_flag, env_float, env_int
 from halo.hardware import is_consumer_blackwell_gpu
 from halo.kernels.bitmask_delta import ShardTable, apply_changed_multi, changed_bits_multi, pack_changed_multi
 from halo.runtime.ranks import is_global_main_process
@@ -32,6 +32,7 @@ DELTA_WEIGHT_ALLGATHER_RESERVE_ENV = "HALO_DELTA_WEIGHT_ALLGATHER_RESERVE_GIB"
 _FSDP_COPY_OUT = _fsdp_param_group.foreach_all_gather_copy_out
 
 # Each delta gather by its group's first parameter, which FSDP2's copy-out is handed.
+DELTA_WEIGHT_ALLGATHER_PREFETCH_ENV = "HALO_DELTA_WEIGHT_ALLGATHER_PREFETCH"
 _in_place_groups: dict[int, DeltaWeightAllGather] = {}
 
 
@@ -39,6 +40,13 @@ def delta_weight_all_gather_enabled() -> bool:
     """On by default on SM12x (RTX PRO 6000), whose GPUs share only PCIe; elsewhere NVLink makes the dense gather
     cheaper than the bitmap passes."""
     return env_flag(DELTA_WEIGHT_ALLGATHER_ENV, is_consumer_blackwell_gpu())
+
+
+def delta_weight_all_gather_prefetch_depth() -> int:
+    """How many decoder units ahead each unit's pre-forward starts gathering (0: FSDP2's implicit next-unit order).
+    Where the held-copy budget freed a unit's copy its gather goes dense, several times longer than a unit's compute
+    at long rows, so it must start more than one unit early to hide."""
+    return env_int(DELTA_WEIGHT_ALLGATHER_PREFETCH_ENV, 2)
 
 
 def supports_delta_weight_all_gather(fsdp_params: list) -> bool:

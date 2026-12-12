@@ -27,6 +27,7 @@ from halo.distributed.delta_weight_allgather import (
     DeltaWeightAllGather,
     HeldCopyBudget,
     delta_weight_all_gather_enabled,
+    delta_weight_all_gather_prefetch_depth,
     patch_fsdp_all_gather_copy_out,
 )
 from halo.distributed.expert_grad_all_to_all import expert_grad_all_to_all_enabled, install_expert_grad_all_to_all
@@ -427,8 +428,10 @@ def apply_fsdp2_per_layer(
         )
         held_copies = HeldCopyBudget() if delta_gather else None
         fp8_gather = MXFP8WeightAllGather() if fp8_weight_all_gather_enabled() and dp_mesh.size() > 1 else None
+        unit_heads: list[nn.Module] = []
         for unit in units:
             unit_layers = [layers[index] for index in unit]
+            unit_heads.append(unit_layers[0])
             for index in unit:
                 split_off += [type(module).__name__ for module in splits[index]]
                 for module in splits[index]:
@@ -446,6 +449,13 @@ def apply_fsdp2_per_layer(
                 if splits[index]:
                     _unshard_with_layer(layers[index], splits[index])
             sharded += 1 + sum(len(splits[index]) for index in unit)
+        depth = delta_weight_all_gather_prefetch_depth() if delta_gather else 0
+        if depth > 0:
+            # ZeRO-2 keeps every unit gathered through the forward, so starting later units early costs no memory.
+            for index, head_module in enumerate(unit_heads):
+                following = unit_heads[index + 1 : index + 1 + depth]
+                if following:
+                    head_module.set_modules_to_forward_prefetch(following)
         embedding = _find_sparse_embedding(model, embed_backbone, dp_mesh, _left_out((embed_backbone,), root_reserved))
         if embedding is not None:
             _shard(embedding, reserved=root_reserved)
