@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 """The changed-weights bitmap kernels against their torch path bit for bit (bf16 and fp32, ragged lengths, signed
-zeros, NaN payloads, nothing or everything changed), and their time on a gpt-oss expert-sized buffer."""
+zeros, NaN payloads, nothing or everything changed, one-byte and escaped changes), and their time on a gpt-oss expert-sized buffer."""
 
 import time
 
@@ -15,7 +15,9 @@ def _pair(n: int, dtype: torch.dtype, fraction: float, seed: int) -> tuple[torch
     old = (torch.randn(n, device="cuda", generator=g) * 0.02).to(dtype)
     new = old.clone()
     picked = torch.rand(n, device="cuda", generator=g) < fraction
-    new[picked] = (new[picked].float() + 1e-3).to(dtype)
+    new.view(torch.int16 if dtype.itemsize == 2 else torch.int32)[picked] += 1
+    far = torch.rand(n, device="cuda", generator=g) < fraction / 10
+    new[far] = (new[far].float() + 1e-1).to(dtype)
     if n > 8:
         old[:4] = torch.tensor([0.0, -0.0, float("nan"), 1.0], dtype=dtype)
         new[:4] = torch.tensor([-0.0, -0.0, float("nan"), 1.0], dtype=dtype)
@@ -24,12 +26,16 @@ def _pair(n: int, dtype: torch.dtype, fraction: float, seed: int) -> tuple[torch
 
 def _codec(old: torch.Tensor, new: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     bits = torch.empty(bd.bitmap_bytes(new.numel()), dtype=torch.uint8, device=new.device)
-    counts = bd.changed_bits(old, new, bits)
-    values = torch.zeros(new.numel() + 7, dtype=new.dtype, device=new.device)
-    bd.pack_changed(new, bits, bd.block_offsets(counts) + 7, values)
+    slots, (changes, escapes) = bd.block_slots(bd.changed_bits(old, new, bits))
+    # A 16-byte offset, as a payload placed after another parameter's.
+    base = 16 + -(-int(changes) // 16) * 16
+    payload = torch.zeros(base + new.element_size() * int(escapes), dtype=torch.uint8, device=new.device)
+    slots[0] += 16
+    slots[1] += base // new.element_size()
+    bd.pack_changed(old, new, bits, slots, payload)
     out = torch.empty_like(old)
-    bd.apply_changed(old, bits, bd.block_offsets(counts) + 7, values, out)
-    return bits, counts, values, out
+    bd.apply_changed(old, bits, slots, payload, out)
+    return bits, slots, payload, out
 
 
 def test_kernels_match_torch_path():
@@ -37,12 +43,11 @@ def test_kernels_match_torch_path():
         for n in (1, 1000, 1024, 1025, 1 << 20, (1 << 20) + 333):
             for fraction in (0.0, 0.2, 1.0):
                 old, new = _pair(n, dtype, fraction, n)
-                bits, counts, values, out = _codec(old, new)
+                bits, slots, payload, out = _codec(old, new)
                 cpu = _codec(old.cpu(), new.cpu())
                 assert torch.equal(bits.cpu(), cpu[0]), (dtype, n, fraction, "bits")
-                assert torch.equal(counts.cpu(), cpu[1]), (dtype, n, fraction, "counts")
-                used = 7 + int(counts.sum())
-                assert torch.equal(values[:used].cpu().view(torch.uint8), cpu[2][:used].view(torch.uint8))
+                assert torch.equal(slots.cpu(), cpu[1]), (dtype, n, fraction, "slots")
+                assert torch.equal(payload.cpu(), cpu[2]), (dtype, n, fraction, "payload")
                 assert torch.equal(out.view(torch.uint8), new.view(torch.uint8)), (dtype, n, fraction, "round trip")
 
 
@@ -56,8 +61,11 @@ def test_time_on_an_expert_bank():
     for _ in range(5):
         _codec(old, new)
     torch.cuda.synchronize()
+    bits = torch.empty(bd.bitmap_bytes(n), dtype=torch.uint8, device="cuda")
+    changes, escapes = (int(v) for v in bd.block_slots(bd.changed_bits(old, new, bits))[1])
     log(
-        f"  bitmap encode + pack + apply, {n / 1e6:.0f}M bf16, 20% changed: {(time.perf_counter() - start) / 5e-3:.2f} ms"
+        f"  bitmap encode + pack + apply, {n / 1e6:.0f}M bf16, 20% changed: {(time.perf_counter() - start) / 5e-3:.2f} ms,"
+        f" payload {(bits.numel() + 16 * (n // 1024) + changes + 2 * escapes) / (2 * n):.1%} of the dense bytes"
     )
 
 

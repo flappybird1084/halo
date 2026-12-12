@@ -3,7 +3,6 @@
 ranks with uneven shards: plain steps, grad-accumulation windows, a reshard between steps (eval, save) and weights
 edited outside the optimizer; and its bitmap codec round-trips."""
 
-import contextlib
 import dataclasses
 import datetime
 import hashlib
@@ -30,7 +29,7 @@ from halo.distributed.fsdp import (
 from halo.kernels.bitmask_delta import (
     apply_changed,
     bitmap_bytes,
-    block_offsets,
+    block_slots,
     changed_bits,
     pack_changed,
 )
@@ -52,8 +51,8 @@ class Case:
     edit: bool = False  # One rank's shard of a weight edited outside the optimizer between steps.
     drop: bool = False  # One rank loses its held copy of the first unit once: every rank must gather it dense.
     dtype: str = "bfloat16"
-    # The tiny model's changes cost more than its dense gather, so the other cases lift the dense cutoff to reach the
-    # delta path; this one keeps it and gathers dense every step.
+    # The tiny model's changes can cost about as much as its dense gather, so the other cases lift the dense cutoff
+    # to reach the delta path every step; this one drops it to zero and must gather dense every step.
     cutoff: bool = False
     # "split": rank 1's memory budget frees every copy but the last to decide, rank 0 keeps all; "tight": every rank's does.
     budget: str = ""
@@ -117,7 +116,7 @@ def _train(case: Case, delta: bool, mesh) -> dict:
 
 
 def _steps(case: Case, model: nn.Module, comms: list) -> dict:
-    lifted = contextlib.nullcontext() if case.cutoff else patch.object(delta_weight_allgather, "DENSE_FRACTION", 1e9)
+    lifted = patch.object(delta_weight_allgather, "DENSE_FRACTION", 0.0 if case.cutoff else 1e9)
     params = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(params, lr=LR, foreach=False)
     rank = dist.get_rank()
@@ -206,7 +205,7 @@ def test_every_gather_with_a_held_copy_sends_changes_only(runs, case):
         assert each["dense"] == dense, f"group {index}: dense gathers"
         assert each["delta"] == gathers - dense
         if each["delta"]:
-            assert 0 < each["changed"] < each["elements"]
+            assert each["sent"] > 0 and each["dense_bytes"] > 0
 
 
 def test_a_full_rank_frees_while_its_peers_keep(runs):
@@ -250,18 +249,25 @@ def test_bitmap_codec_round_trips(dtype, n):
     generator = torch.Generator().manual_seed(n)
     old = torch.randn(n, generator=generator).to(dtype)
     new = old.clone()
+    as_int = torch.int16 if dtype.itemsize == 2 else torch.int32
+    # One-step changes, and a large jump at both ends that must escape to its whole value.
     picked = torch.rand(n, generator=generator) < 0.3
-    new[picked] += 1.0
+    new.view(as_int)[picked] += 1
+    new[0] = old[0] + 1000.0
+    new[-1] = old[-1] + 1000.0
     bits = torch.empty(bitmap_bytes(n), dtype=torch.uint8)
-    counts = changed_bits(old, new, bits)
-    changed = old.view(torch.int16 if dtype.itemsize == 2 else torch.int32) != new.view(
-        torch.int16 if dtype.itemsize == 2 else torch.int32
-    )
-    assert int(counts.sum()) == int(changed.sum())
-    values = torch.zeros(n, dtype=dtype)
-    pack_changed(new, bits, block_offsets(counts), values)
+    stats = changed_bits(old, new, bits)
+    changed = old.view(as_int) != new.view(as_int)
+    slots, (changes, escapes) = block_slots(stats)
+    assert int(changes) == int(changed.sum())
+    assert int(escapes) == (1 if n == 1 else 2)
+    # The escaped values start after every change byte, as the gather lays them out.
+    base = -(-int(changes) // 16) * 16
+    payload = torch.zeros(base + dtype.itemsize * int(escapes), dtype=torch.uint8)
+    slots[1] += base // dtype.itemsize
+    pack_changed(old, new, bits, slots, payload)
     out = torch.empty_like(old)
-    apply_changed(old, bits, block_offsets(counts), values, out)
+    apply_changed(old, bits, slots, payload, out)
     assert torch.equal(out.view(torch.uint8), new.view(torch.uint8))
 
 
