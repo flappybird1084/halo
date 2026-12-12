@@ -30,6 +30,8 @@ EXPERT_GRAD_ALL_TO_ALL_MAX_FRACTION_ENV = "HALO_EXPERT_GRAD_ALL_TO_ALL_MAX_FRACT
 # Values per routed row: the expert input, gate and up output gradients, GLU output and expert output gradient.
 ROW_OPERANDS = 5
 _LOGGED_STEPS = {1, 2, 3, 10, 100}
+# Debug: check each layer's counts against its sort and its owner gradients against a dense all-reduce (slow).
+_CHECK = env_flag("HALO_EXPERT_GRAD_CHECK")
 
 
 def expert_grad_all_to_all_enabled() -> bool:
@@ -111,16 +113,42 @@ class ExpertGradSink:
             self.owners.stats["routed" if self._routed else "dense"] += 1
         return self._routed
 
-    def take_down(self, gated: torch.Tensor, grad_expert: torch.Tensor) -> None:
+    def take_down(self, gated: torch.Tensor, grad_expert: torch.Tensor, offs: torch.Tensor) -> None:
         """The down bank's operands, rows sorted by expert: ``gated`` ``[R, I]`` and ``grad_expert`` ``[R, H]``."""
         received = self._exchange((gated, grad_expert))
         self._owner_grad(2, *received)
+        if _CHECK:
+            self._check(2, gated, grad_expert, offs)
 
-    def take_gate_up(self, tokens: torch.Tensor, grad_gate: torch.Tensor, grad_up: torch.Tensor) -> None:
+    def take_gate_up(
+        self, tokens: torch.Tensor, grad_gate: torch.Tensor, grad_up: torch.Tensor, offs: torch.Tensor
+    ) -> None:
         """The gate and up banks' operands, rows sorted by expert: ``tokens`` ``[R, H]`` and two ``[R, I]``."""
         tokens_in, grad_gate_in, grad_up_in = self._exchange((tokens, grad_gate, grad_up))
         self._owner_grad(0, tokens_in, grad_gate_in)
         self._owner_grad(1, tokens_in, grad_up_in)
+        if _CHECK:
+            self._check(0, tokens, grad_gate, offs)
+            self._check(1, tokens, grad_up, offs)
+
+    def _check(self, bank: int, rows: torch.Tensor, grad_rows: torch.Tensor, offs: torch.Tensor) -> None:
+        owners = self.owners
+        torch.cuda.current_stream().wait_stream(owners.stream)
+        counts = torch.diff(offs.to(torch.int64), prepend=offs.new_zeros(1, dtype=torch.int64)).tolist()
+        planned = self.counts.table()[owners.rank]
+        fsdp_param = owners.params[bank]
+        _, full = grouped_mm_grads(rows, rows.new_empty(0), grad_rows, offs.to(torch.int32), False, True)
+        full = full.float()
+        dist.all_reduce(full, group=owners.group)
+        per = owners.experts_per_owner
+        ref = full[owners.rank * per : (owners.rank + 1) * per] / owners.world
+        got = fsdp_param.sharded_param.grad._local_tensor.float()
+        rel = ((got - ref).norm() / ref.norm().clamp_min(1e-30)).item()
+        if owners.rank == 0 or counts != planned:
+            logger.warning(
+                f"Expert-grad check bank {bank} rank {owners.rank}: counts match {counts == planned}, rows "
+                f"{rows.shape[0]} vs planned {sum(planned)}, rel err {rel:.2e}, ref norm {ref.norm().item():.3e}"
+            )
 
     def _exchange(self, operands: tuple[torch.Tensor, ...]) -> list[torch.Tensor]:
         """COLLECTIVE: all-to-all of each operand's rows to their experts' owners, received in expert-major order."""

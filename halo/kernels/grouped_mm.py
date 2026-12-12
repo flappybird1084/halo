@@ -117,7 +117,7 @@ class _SM120GroupedMMBiasFunction(Function):
             mat_a, mat_b, grad_output, offs, ctx.needs_input_grad[0], needs_b and not routed
         )
         if routed:
-            ctx.sink.take_down(mat_a, grad_output)
+            ctx.sink.take_down(mat_a, grad_output, offs)
         grad_bias = grouped_bias_grad(grad_output, offs, ctx.bias_dtype) if ctx.needs_input_grad[2] else None
         return grad_mat_a, grad_mat_b, grad_bias, None, None
 
@@ -160,7 +160,7 @@ class _SM120GateUpGLUFunction(Function):
             else None
         )
         if (needs_gate_w or needs_up_w) and ctx.sink is not None and ctx.sink.routes():
-            ctx.sink.take_gate_up(x, grad_gate, grad_up)
+            ctx.sink.take_gate_up(x, grad_gate, grad_up, offs)
             return grad_x, None, None, grad_gate_bias, grad_up_bias, None, None, None
         _, grad_gate_w = grouped_mm_grads(x, gate_w, grad_gate, offs, False, needs_gate_w)
         del grad_gate
