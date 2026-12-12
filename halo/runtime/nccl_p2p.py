@@ -205,9 +205,11 @@ def _release(path: Path, readers: int) -> None:
     fd = os.open(count, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
     try:
         os.write(fd, b".")
+        # Sized through the open descriptor: a sibling that saw the last read may already have unlinked the path.
+        seen = os.fstat(fd).st_size
     finally:
         os.close(fd)
-    if count.stat().st_size >= readers:
+    if seen >= readers:
         path.unlink(missing_ok=True)
         count.unlink(missing_ok=True)
 

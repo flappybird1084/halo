@@ -210,3 +210,21 @@ def test_a_lone_local_rank_leaves_no_file(node):
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+def test_a_reader_racing_the_last_ones_removal_does_not_fail(tmp_path, monkeypatch):
+    # The last sibling unlinks the count between this rank's append and its size check.
+    path = tmp_path / "halo-nccl-p2p-race.json"
+    path.write_text(json.dumps({"result": None}))
+    count = path.with_name(path.name + ".readers")
+    count.write_bytes(b".")
+    close = os.close
+
+    def close_then_sibling_unlinks(fd):
+        close(fd)
+        path.unlink(missing_ok=True)
+        count.unlink(missing_ok=True)
+
+    monkeypatch.setattr(nccl_p2p.os, "close", close_then_sibling_unlinks)
+    nccl_p2p._release(path, readers=2)
+    assert not path.exists() and not count.exists()
