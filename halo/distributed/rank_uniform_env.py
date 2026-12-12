@@ -10,6 +10,12 @@ from halo.checkpoint.writing import (
     validate_checkpoint_writers_per_node,
 )
 from halo.distributed.delta_weight_allgather import DELTA_WEIGHT_ALLGATHER_ENV, delta_weight_all_gather_enabled
+from halo.distributed.expert_grad_all_to_all import (
+    EXPERT_GRAD_ALL_TO_ALL_ENV,
+    EXPERT_GRAD_ALL_TO_ALL_MAX_FRACTION_ENV,
+    expert_grad_all_to_all_enabled,
+    expert_grad_all_to_all_max_fraction,
+)
 from halo.distributed.expert_parallel.deepep.capacity import GIN_MAX_TOKENS_PER_RANK
 from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_GPU_TIMEOUT_S,
@@ -64,6 +70,8 @@ def rank_uniform_settings() -> dict[str, object]:
         FP8_WEIGHT_ALLGATHER_ENV: fp8_weight_all_gather_enabled(),
         DELTA_WEIGHT_ALLGATHER_ENV: delta_weight_all_gather_enabled(),
         SPARSE_EMBEDDING_COMM_ENV: sparse_embedding_comm_enabled(),
+        EXPERT_GRAD_ALL_TO_ALL_ENV: expert_grad_all_to_all_enabled(),
+        EXPERT_GRAD_ALL_TO_ALL_MAX_FRACTION_ENV: expert_grad_all_to_all_max_fraction(),
         "HALO_ADAMW_MOMENT_BITS": adamw_moment_bits(),
         "HALO_GRADIENT_CHECKPOINTING_PLAN": env_flag("HALO_GRADIENT_CHECKPOINTING_PLAN"),
         "HALO_GRADIENT_CHECKPOINTING_PLAN_BUDGET_FRACTION": env_float(

@@ -98,29 +98,33 @@ def grouped_mm(mat_a, mat_b, *, offs=None):
 
 class _SM120GroupedMMBiasFunction(Function):
     """``mat_a @ mat_b[g] + bias[g]`` per group in one SM120 kernel, the bias added to the fp32 accumulator; its
-    gradient is each group's row sum."""
+    gradient is each group's row sum. A ``sink`` that routes takes the weight gradient's operands instead."""
 
     @staticmethod
-    def forward(ctx, mat_a, mat_b, bias, offs):
+    def forward(ctx, mat_a, mat_b, bias, offs, sink):
         offs = offs.to(torch.int32)
         ctx.save_for_backward(mat_a, mat_b, offs)
-        ctx.bias_dtype = bias.dtype
+        ctx.bias_dtype, ctx.sink = bias.dtype, sink
         return grouped_rows_mm(mat_a, mat_b, offs, bias=bias)
 
     @staticmethod
     def backward(ctx, grad_output):
         mat_a, mat_b, offs = ctx.saved_tensors
         grad_output = grad_output.contiguous()
+        needs_b = ctx.needs_input_grad[1]
+        routed = needs_b and ctx.sink is not None and ctx.sink.routes()
         grad_mat_a, grad_mat_b = grouped_mm_grads(
-            mat_a, mat_b, grad_output, offs, ctx.needs_input_grad[0], ctx.needs_input_grad[1]
+            mat_a, mat_b, grad_output, offs, ctx.needs_input_grad[0], needs_b and not routed
         )
+        if routed:
+            ctx.sink.take_down(mat_a, grad_output, offs)
         grad_bias = grouped_bias_grad(grad_output, offs, ctx.bias_dtype) if ctx.needs_input_grad[2] else None
-        return grad_mat_a, grad_mat_b, grad_bias, None
+        return grad_mat_a, grad_mat_b, grad_bias, None, None
 
 
-def grouped_mm_with_bias(mat_a, mat_b, bias, *, offs):
+def grouped_mm_with_bias(mat_a, mat_b, bias, *, offs, sink=None):
     """``grouped_mm`` plus the per-group ``bias`` ``[G, N]``; call only where :func:`runs_sm120_kernel` holds."""
-    return _SM120GroupedMMBiasFunction.apply(mat_a, mat_b, bias, offs)
+    return _SM120GroupedMMBiasFunction.apply(mat_a, mat_b, bias, offs, sink)
 
 
 class _SM120GateUpGLUFunction(Function):
@@ -128,8 +132,9 @@ class _SM120GateUpGLUFunction(Function):
     bias GEMMs and the GLU would save; the backward is theirs bit for bit, the two input gradients summed in one launch."""
 
     @staticmethod
-    def forward(ctx, x, gate_w, up_w, gate_bias, up_bias, offs, combine):
+    def forward(ctx, x, gate_w, up_w, gate_bias, up_bias, offs, combine, sink):
         offs = offs.to(torch.int32)
+        ctx.sink = sink
         gate, up, out = grouped_gate_up_glu(x, gate_w, up_w, gate_bias, up_bias, offs, glu_kernel_args(combine))
         ctx.save_for_backward(x, gate_w, up_w, offs)
         # Held outside the saved tensors so the backward frees them once the GLU's gradient is taken, as the three-launch
@@ -154,13 +159,16 @@ class _SM120GateUpGLUFunction(Function):
             if needs_x
             else None
         )
+        if (needs_gate_w or needs_up_w) and ctx.sink is not None and ctx.sink.routes():
+            ctx.sink.take_gate_up(x, grad_gate, grad_up, offs)
+            return grad_x, None, None, grad_gate_bias, grad_up_bias, None, None, None
         _, grad_gate_w = grouped_mm_grads(x, gate_w, grad_gate, offs, False, needs_gate_w)
         del grad_gate
         _, grad_up_w = grouped_mm_grads(x, up_w, grad_up, offs, False, needs_up_w)
-        return grad_x, grad_gate_w, grad_up_w, grad_gate_bias, grad_up_bias, None, None
+        return grad_x, grad_gate_w, grad_up_w, grad_gate_bias, grad_up_bias, None, None, None
 
 
-def grouped_gate_up_glu_with_bias(x, gate_w, up_w, gate_bias, up_bias, combine: GluCombine, *, offs):
+def grouped_gate_up_glu_with_bias(x, gate_w, up_w, gate_bias, up_bias, combine: GluCombine, *, offs, sink=None):
     """The GLU of the gate and up projections with their biases; call only where :func:`runs_sm120_kernel` holds for
-    both banks and the fused GLU is enabled."""
-    return _SM120GateUpGLUFunction.apply(x, gate_w, up_w, gate_bias, up_bias, offs, combine)
+    both banks and the fused GLU is enabled. A ``sink`` that routes takes both weight gradients' operands."""
+    return _SM120GateUpGLUFunction.apply(x, gate_w, up_w, gate_bias, up_bias, offs, combine, sink)

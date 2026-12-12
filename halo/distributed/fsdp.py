@@ -28,6 +28,7 @@ from halo.distributed.delta_weight_allgather import (
     HeldCopyBudget,
     delta_weight_all_gather_enabled,
 )
+from halo.distributed.expert_grad_all_to_all import expert_grad_all_to_all_enabled, install_expert_grad_all_to_all
 from halo.distributed.fp8_weight_allgather import MXFP8WeightAllGather, fp8_weight_all_gather_enabled
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
 from halo.distributed.sparse_embedding_comm import install_sparse_embedding_comm, sparse_embedding_comm_enabled
@@ -473,6 +474,8 @@ def apply_fsdp2_per_layer(
     if config_declares_multimodality(getattr(model, "config", None)):
         for module in {embed_backbone, model}:
             _agree_grad_presence_before_reducing(module)
+    if layers is not None and expert_grad_all_to_all_enabled() and dp_mesh.ndim == 1 and dp_mesh.size() > 1:
+        install_expert_grad_all_to_all(fsdp2_param_groups(model), dist.get_process_group_ranks(dp_mesh.get_group()))
     return sharded
 
 
