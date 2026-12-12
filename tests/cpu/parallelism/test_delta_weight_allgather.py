@@ -3,7 +3,6 @@
 ranks with uneven shards: plain steps, grad-accumulation windows, a reshard between steps (eval, save) and weights
 edited outside the optimizer; and its bitmap codec round-trips."""
 
-import contextlib
 import dataclasses
 import datetime
 import hashlib
@@ -52,8 +51,8 @@ class Case:
     edit: bool = False  # One rank's shard of a weight edited outside the optimizer between steps.
     drop: bool = False  # One rank loses its held copy of the first unit once: every rank must gather it dense.
     dtype: str = "bfloat16"
-    # The tiny model's changes cost more than its dense gather, so the other cases lift the dense cutoff to reach the
-    # delta path; this one keeps it and gathers dense every step.
+    # The tiny model's changes can cost about as much as its dense gather, so the other cases lift the dense cutoff
+    # to reach the delta path every step; this one drops it to zero and must gather dense every step.
     cutoff: bool = False
     # "split": rank 1's memory budget frees every copy but the last to decide, rank 0 keeps all; "tight": every rank's does.
     budget: str = ""
@@ -117,7 +116,7 @@ def _train(case: Case, delta: bool, mesh) -> dict:
 
 
 def _steps(case: Case, model: nn.Module, comms: list) -> dict:
-    lifted = contextlib.nullcontext() if case.cutoff else patch.object(delta_weight_allgather, "DENSE_FRACTION", 1e9)
+    lifted = patch.object(delta_weight_allgather, "DENSE_FRACTION", 0.0 if case.cutoff else 1e9)
     params = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(params, lr=LR, foreach=False)
     rank = dist.get_rank()
