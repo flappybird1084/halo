@@ -30,8 +30,8 @@ def _codec(old: torch.Tensor, new: torch.Tensor) -> tuple[torch.Tensor, torch.Te
     # A 16-byte offset, as a payload placed after another parameter's.
     base = 16 + -(-int(changes) // 16) * 16
     payload = torch.zeros(base + new.element_size() * int(escapes), dtype=torch.uint8, device=new.device)
-    slots[:, 0] += 16
-    slots[:, 1] += base // new.element_size()
+    slots[0] += 16
+    slots[1] += base // new.element_size()
     bd.pack_changed(old, new, bits, slots, payload)
     out = torch.empty_like(old)
     bd.apply_changed(old, bits, slots, payload, out)

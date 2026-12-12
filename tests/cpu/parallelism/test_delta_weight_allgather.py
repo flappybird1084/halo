@@ -264,7 +264,7 @@ def test_bitmap_codec_round_trips(dtype, n):
     # The escaped values start after every change byte, as the gather lays them out.
     base = -(-int(changes) // 16) * 16
     payload = torch.zeros(base + dtype.itemsize * int(escapes), dtype=torch.uint8)
-    slots[:, 1] += base // dtype.itemsize
+    slots[1] += base // dtype.itemsize
     pack_changed(old, new, bits, slots, payload)
     out = torch.empty_like(old)
     apply_changed(old, bits, slots, payload, out)

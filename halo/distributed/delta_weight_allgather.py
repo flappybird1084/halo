@@ -165,7 +165,7 @@ class DeltaWeightAllGather(AllGather):
         itemsize = input_tensor.element_size()
         # Payload: the bitmaps, each block's first change byte and first escaped value (so a receiver needs no scan),
         # every change byte, then the escaped values.
-        blocks = sum(offs.shape[0] for offs in offsets)
+        blocks = sum(offs.shape[1] for offs in offsets)
         head = bits.numel() + 16 * blocks
 
         most = max(_escape_base(row) + itemsize * sum(pair[1] for pair in row) for row in counts)
@@ -175,9 +175,9 @@ class DeltaWeightAllGather(AllGather):
         self._record(world * send_bytes, world * input_tensor.numel() * itemsize)
         send = torch.empty(send_bytes, dtype=torch.uint8, device=input_tensor.device)
         send[: bits.numel()] = bits
-        slots = send[bits.numel() : head].view(torch.int64).view(-1, 2)
+        slots = send[bits.numel() : head].view(torch.int64)
         values = send[head:]
-        block_sizes = [offs.shape[0] for offs in offsets]
+        block_sizes = [offs.numel() for offs in offsets]
         narrow_start, escape_start = 0, _escape_base(counts[rank]) // itemsize
         for buf, size, n, b, offs, slot, (changed, escaped) in zip(
             held,
@@ -189,8 +189,9 @@ class DeltaWeightAllGather(AllGather):
             counts[rank],
             strict=True,
         ):
-            torch.add(offs[:, 0], narrow_start, out=slot[:, 0])
-            torch.add(offs[:, 1], escape_start, out=slot[:, 1])
+            slot = slot.view(2, -1)
+            torch.add(offs[0], narrow_start, out=slot[0])
+            torch.add(offs[1], escape_start, out=slot[1])
             pack_changed(buf.view(world, size)[rank], n, b, slot, values)
             narrow_start += changed
             escape_start += escaped
@@ -202,7 +203,7 @@ class DeltaWeightAllGather(AllGather):
                 out[source].copy_(input_tensor)
                 continue
             block = recv[source * send_bytes : (source + 1) * send_bytes]
-            src_slots = block[bits.numel() : head].view(torch.int64).view(-1, 2).split(block_sizes)
+            src_slots = [slot.view(2, -1) for slot in block[bits.numel() : head].view(torch.int64).split(block_sizes)]
             src_values = block[head:]
             for buf, size, b, slot, dst in zip(
                 held, sizes, block[: bits.numel()].split(bit_sizes), src_slots, out[source].split(sizes), strict=True
