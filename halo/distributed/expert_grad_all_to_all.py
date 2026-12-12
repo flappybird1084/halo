@@ -147,7 +147,9 @@ class ExpertGradSink:
         if owners.rank == 0 or counts != planned:
             logger.warning(
                 f"Expert-grad check bank {bank} rank {owners.rank}: counts match {counts == planned}, rows "
-                f"{rows.shape[0]} vs planned {sum(planned)}, rel err {rel:.2e}, ref norm {ref.norm().item():.3e}"
+                f"{rows.shape[0]} vs planned {sum(planned)}, rel err {rel:.2e}, ref norm {ref.norm().item():.3e}, "
+                f"rows norm {rows.float().norm().item():.3e}, grad rows norm {grad_rows.float().norm().item():.3e}, "
+                f"offs {offs[-1].item()}"
             )
 
     def _exchange(self, operands: tuple[torch.Tensor, ...]) -> list[torch.Tensor]:
