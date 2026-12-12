@@ -4,7 +4,7 @@ Under ``fsdp_shard_ep1_experts`` each rank holds whole experts of a bank (rows o
 every rank compute every expert's weight gradient from its own rows and reduce-scatters the full banks. With few rows
 per rank, the rows themselves are far smaller: each rank sends the rows routed to another owner's experts, their input
 and their output gradient, and the owner rebuilds the gate, up and GLU values and the GLU's gradients from its own
-shard of the banks (the same kernels give the same bits), then computes its experts' gradients over every rank's rows
+shard of the banks, then computes its experts' gradients over every rank's rows
 in one fp32-accumulated GEMM per bank. The value equals the dense sum up to rounding order. A layer whose rows would cost more than the dense reduce-scatter keeps the dense path; the
 choice is read off counts every rank gathers in the forward, so it is rank-uniform and costs no host sync."""
 
@@ -34,6 +34,11 @@ ROW_OPERANDS = 2
 _LOGGED_STEPS = {1, 2, 3, 10, 100}
 # Debug: check each layer's counts against its sort and its owner gradients against a dense all-reduce (slow).
 _CHECK = env_flag("HALO_EXPERT_GRAD_CHECK")
+
+
+def expert_grad_all_to_all_max_fraction() -> float:
+    """Largest busiest-rank row bytes, as a fraction of the dense reduce-scatter, that still routes a layer."""
+    return env_float(EXPERT_GRAD_ALL_TO_ALL_MAX_FRACTION_ENV, 0.5)
 
 
 def expert_grad_all_to_all_enabled() -> bool:
@@ -114,7 +119,7 @@ class ExpertGradSink:
             dense_bytes = 3 * self.owners.experts * hidden * inter * (self.owners.world - 1) / self.owners.world
             row_bytes = ROW_OPERANDS * max(hidden, inter)
             busiest = max(self._plan.max_sent, self._plan.max_received) * row_bytes
-            self._routed = busiest <= env_float(EXPERT_GRAD_ALL_TO_ALL_MAX_FRACTION_ENV, 0.5) * dense_bytes
+            self._routed = busiest <= expert_grad_all_to_all_max_fraction() * dense_bytes
             self.owners.stats["routed" if self._routed else "dense"] += 1
         return self._routed
 

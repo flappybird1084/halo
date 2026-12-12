@@ -184,6 +184,9 @@ modes shard gradients and optimizer states across the DP ranks.
 Under ZeRO-2 on a 1-D mesh, `HALO_DELTA_WEIGHT_ALLGATHER` (on by default on SM12x) keeps each decoder unit's and the
 root's gathered buffer across the reshard, so the next all-gather sends only the elements that changed since
 (`halo/distributed/delta_weight_allgather.py`, [Configuration](../reference/configuration-reference.md#environment-variables)).
+`HALO_EXPERT_GRAD_ALL_TO_ALL` (on by default on SM12x) replaces a gpt-oss expert bank's dense reduce-scatter
+with an all-to-all of the routed rows, summed on the rank that owns each expert
+(`halo/distributed/expert_grad_all_to_all.py`, [Configuration](../reference/configuration-reference.md#environment-variables)).
 
 Set it with `--fsdp_reshard_after_forward`. It is allowed only where the backward re-gather is a plain
 all-gather: pure DP, CP, TP at `data_parallel_size==1`, and an `ep_group_size==1` MoE (its no-op
