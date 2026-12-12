@@ -219,14 +219,18 @@ class EPGptOssMoELayer(EPMoELayerBase):
         if biases and (self._lowp is None or not self._lowp.enabled) and supports_sm120_kernel(device, dtype):
             warm_grouped_bias_grad(self.experts_per_rank, {bias.shape[-1] for bias in biases}, device, dtype)
 
-    def expert_grad_bank_attrs(self) -> tuple[str, str, str] | None:
-        """The gate, up and down banks whose weight gradients an owner can sum from routed rows: the plain bf16
-        grouped banks at ``ep_size`` 1 without expert TP, adapters or low-precision compute."""
+    def expert_grad_bank_attrs(self) -> tuple[str, ...] | None:
+        """The gate, up and down banks whose weight gradients an owner can sum from routed rows, then the gate and up
+        biases it rebuilds their outputs with: the plain bf16 grouped banks at ``ep_size`` 1 without expert TP,
+        adapters or low-precision compute."""
         if not (self._use_grouped_mm and self.ep_size == 1 and self.expert_tp_size == 1):
             return None
         if (self._lowp is not None and self._lowp.enabled) or self._expert_lora_attrs:
             return None
-        return (*self._deinterleaved_gate_up_attrs(), "down_proj")
+        gate, up = self._deinterleaved_gate_up_attrs()
+        if getattr(self, f"{gate}_bias", None) is None or getattr(self, f"{up}_bias", None) is None:
+            return None
+        return (gate, up, "down_proj", f"{gate}_bias", f"{up}_bias")
 
     def _expert_grad_sink(self, offs: torch.Tensor) -> ExpertGradSink | None:
         """COLLECTIVE where installed: the sink of this pass's expert weight gradients. The counts are gathered in the
@@ -236,13 +240,17 @@ class EPGptOssMoELayer(EPMoELayerBase):
             return None
         scope = active_recompute_scope()
         if scope is None:
-            return ExpertGradSink(owners, owners.gather_counts(offs)) if torch.is_grad_enabled() else None
+            return (
+                ExpertGradSink(owners, owners.gather_counts(offs), self._gptoss_glu)
+                if torch.is_grad_enabled()
+                else None
+            )
         if not scope.grad_enabled:
             return None
         slot = scope.slot(self, "expert_grad_counts")
         if not scope.is_recompute:
             slot["counts"] = owners.gather_counts(offs)
-        return ExpertGradSink(owners, slot["counts"]) if torch.is_grad_enabled() else None
+        return ExpertGradSink(owners, slot["counts"], self._gptoss_glu) if torch.is_grad_enabled() else None
 
     def _grouped_expert_ffn(
         self,
@@ -254,6 +262,8 @@ class EPGptOssMoELayer(EPMoELayerBase):
         """Three grouped GEMM calls (gate, up, down) with de-interleaved weights, each plus its expert bias."""
         gate_attr, up_attr = self._deinterleaved_gate_up_attrs()
         sink = self._expert_grad_sink(offs)
+        if sink is not None:
+            sink.tokens = sorted_tokens
         gated = self._fused_gate_up_glu(sorted_tokens, gate_attr, up_attr, offs, output_dtype, sink)
         if gated is None:
             sink = None

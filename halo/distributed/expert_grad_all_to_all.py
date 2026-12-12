@@ -2,10 +2,10 @@
 
 Under ``fsdp_shard_ep1_experts`` each rank holds whole experts of a bank (rows on dim 0), yet the dense path makes
 every rank compute every expert's weight gradient from its own rows and reduce-scatters the full banks. With few rows
-per rank, the rows themselves are far smaller: each rank sends the GEMM operands of the rows routed to another owner's
-experts (the expert input, the gate and up output gradients, the GLU output and the expert output gradient), and the
-owner computes its experts' gradients over every rank's rows in one fp32-accumulated GEMM. The value equals the dense
-sum up to rounding order. A layer whose rows would cost more than the dense reduce-scatter keeps the dense path; the
+per rank, the rows themselves are far smaller: each rank sends the rows routed to another owner's experts, their input
+and their output gradient, and the owner rebuilds the gate, up and GLU values and the GLU's gradients from its own
+shard of the banks (the same kernels give the same bits), then computes its experts' gradients over every rank's rows
+in one fp32-accumulated GEMM per bank. The value equals the dense sum up to rounding order. A layer whose rows would cost more than the dense reduce-scatter keeps the dense path; the
 choice is read off counts every rank gathers in the forward, so it is rank-uniform and costs no host sync."""
 
 from __future__ import annotations
@@ -20,15 +20,17 @@ from torch.distributed.fsdp._fully_shard._fsdp_param import FSDPParam
 
 from halo.env import env_flag, env_float
 from halo.hardware import is_consumer_blackwell_gpu
+from halo.kernels.fused_glu import GluCombine
 from halo.kernels.grouped_mm import grouped_mm_grads
+from halo.kernels.grouped_mm_sm120 import grouped_rows_mm
 
 logger = logging.getLogger(__name__)
 
 EXPERT_GRAD_ALL_TO_ALL_ENV = "HALO_EXPERT_GRAD_ALL_TO_ALL"
 # A layer whose busiest rank would move more than this fraction of the dense reduce-scatter's bytes reduces densely.
 EXPERT_GRAD_ALL_TO_ALL_MAX_FRACTION_ENV = "HALO_EXPERT_GRAD_ALL_TO_ALL_MAX_FRACTION"
-# Values per routed row: the expert input, gate and up output gradients, GLU output and expert output gradient.
-ROW_OPERANDS = 5
+# Values per routed row: the expert input and the expert output gradient.
+ROW_OPERANDS = 2
 _LOGGED_STEPS = {1, 2, 3, 10, 100}
 # Debug: check each layer's counts against its sort and its owner gradients against a dense all-reduce (slow).
 _CHECK = env_flag("HALO_EXPERT_GRAD_CHECK")
@@ -44,6 +46,7 @@ class ExpertGradOwners:
     """One MoE layer's sharded gate, up and down banks and the group their owners exchange rows over."""
 
     params: tuple[FSDPParam, FSDPParam, FSDPParam]  # gate [E, H, I], up [E, H, I], down [E, I, H]
+    biases: tuple[FSDPParam, FSDPParam]  # gate [E, I], up [E, I]
     group: dist.ProcessGroup
     stream: torch.cuda.Stream
     stats: dict = field(default_factory=lambda: {"routed": 0, "dense": 0})
@@ -94,9 +97,11 @@ class ExpertGradSink:
     """Takes a layer's expert weight-gradient operands in backward and returns where the owners compute them; the
     autograd Functions call :meth:`routes` first and compute their own weight gradients when it is False."""
 
-    def __init__(self, owners: ExpertGradOwners, counts: RoutedCounts):
+    def __init__(self, owners: ExpertGradOwners, counts: RoutedCounts, combine: GluCombine):
         self.owners = owners
         self.counts = counts
+        self.combine = combine
+        self.tokens: torch.Tensor | None = None  # the pass's expert-sorted input, set before the gate/up GEMM
         self._plan: _Plan | None = None
         self._routed: bool | None = None
 
@@ -114,19 +119,17 @@ class ExpertGradSink:
         return self._routed
 
     def take_down(self, gated: torch.Tensor, grad_expert: torch.Tensor, offs: torch.Tensor) -> None:
-        """The down bank's operands, rows sorted by expert: ``gated`` ``[R, I]`` and ``grad_expert`` ``[R, H]``."""
-        received = self._exchange((gated, grad_expert))
-        self._owner_grad(2, *received)
+        """All three banks' gradients from the pass's input rows and ``grad_expert`` ``[R, H]``, the down projection's
+        output gradient, rows sorted by expert; ``gated`` only feeds the debug check."""
+        tokens_in, grad_in = self._exchange((self.tokens, grad_expert))
+        self._owner_grads(tokens_in, grad_in)
         if _CHECK:
             self._check(2, gated, grad_expert, offs)
 
     def take_gate_up(
         self, tokens: torch.Tensor, grad_gate: torch.Tensor, grad_up: torch.Tensor, offs: torch.Tensor
     ) -> None:
-        """The gate and up banks' operands, rows sorted by expert: ``tokens`` ``[R, H]`` and two ``[R, I]``."""
-        tokens_in, grad_gate_in, grad_up_in = self._exchange((tokens, grad_gate, grad_up))
-        self._owner_grad(0, tokens_in, grad_gate_in)
-        self._owner_grad(1, tokens_in, grad_up_in)
+        """Nothing to send: :meth:`take_down` already gave the owners these banks' gradients."""
         if _CHECK:
             self._check(0, tokens, grad_gate, offs)
             self._check(1, tokens, grad_up, offs)
@@ -167,21 +170,33 @@ class ExpertGradSink:
                 received.append(out.index_select(0, plan.order(out.device)))
         return received
 
-    def _owner_grad(self, bank: int, rows: torch.Tensor, grad_rows: torch.Tensor) -> None:
-        """The owner's bank gradient over every rank's rows, divided by the world size as FSDP2's AVG divides it."""
+    def _owner_grads(self, tokens: torch.Tensor, grad_out: torch.Tensor) -> None:
+        """The owner's three bank gradients over every rank's rows, divided by the world size as FSDP2's AVG divides
+        them. Gate, up and the GLU are rebuilt from this rank's shard, which holds exactly its experts."""
         owners, plan = self.owners, self._plan
-        fsdp_param = owners.params[bank]
-        local = fsdp_param.sharded_param._local_tensor
-        main = torch.cuda.current_stream(rows.device)
+        gate_w, up_w, down_w = (param.sharded_param._local_tensor for param in owners.params)
+        gate_b, up_b = (param.sharded_param._local_tensor.to(tokens.dtype) for param in owners.biases)
+        main = torch.cuda.current_stream(tokens.device)
         with torch.cuda.stream(owners.stream):
-            _, grad = grouped_mm_grads(rows, local, grad_rows, plan.offsets(rows.device), False, True)
-            grad.mul_(1.0 / owners.world)
-            sharded = fsdp_param.sharded_param
-            if sharded.grad is None:
-                grad.record_stream(main)
-                sharded.grad = fsdp_param.to_sharded_dtensor(grad)
-            else:
-                sharded.grad._local_tensor.add_(grad)
+            offs = plan.offsets(tokens.device)
+            gate = grouped_rows_mm(tokens, gate_w, offs, bias=gate_b)
+            up = grouped_rows_mm(tokens, up_w, offs, bias=up_b)
+            gated = self.combine.forward_rows(gate, up)
+            _, grad_down = grouped_mm_grads(gated, down_w, grad_out, offs, False, True)
+            del gated
+            grad_gated = grouped_rows_mm(grad_out, down_w.transpose(-2, -1), offs)
+            grad_gate, grad_up = self.combine.backward_rows(gate, up, grad_gated)
+            del gate, up, grad_gated
+            _, grad_gate_w = grouped_mm_grads(tokens, gate_w, grad_gate, offs, False, True)
+            _, grad_up_w = grouped_mm_grads(tokens, up_w, grad_up, offs, False, True)
+            for fsdp_param, grad in zip(owners.params, (grad_gate_w, grad_up_w, grad_down), strict=True):
+                grad.mul_(1.0 / owners.world)
+                sharded = fsdp_param.sharded_param
+                if sharded.grad is None:
+                    grad.record_stream(main)
+                    sharded.grad = fsdp_param.to_sharded_dtensor(grad)
+                else:
+                    sharded.grad._local_tensor.add_(grad)
         _queue_stream_join(owners.stream)
 
 
@@ -270,7 +285,7 @@ def _refusal(attrs: tuple[str, ...] | None, params: dict[str, FSDPParam], world:
     if missing:
         return f"banks not FSDP2-managed: {missing} (managed: {sorted(params)})"
     banks = [params[attr] for attr in attrs]
-    experts = banks[0].sharded_param.shape[0]  # the DTensor's global shape
+    experts = banks[0].sharded_param.shape[0]  # the DTensor's global shape (biases share dim 0)
     for bank in banks:
         if bank.fsdp_placement.dim != 0 or bank.is_dtensor:
             return f"{bank._module_info.param_name}: placement {bank.fsdp_placement}, dtensor {bank.is_dtensor}"
@@ -278,7 +293,7 @@ def _refusal(attrs: tuple[str, ...] | None, params: dict[str, FSDPParam], world:
             return f"{bank._module_info.param_name}: {experts} experts over {world} ranks"
         if bank.padded_sharded_param_size[0] * world != experts:
             return f"{bank._module_info.param_name}: padded shard {tuple(bank.padded_sharded_param_size)}"
-        if bank.sharded_param.dtype != torch.bfloat16:
+        if bank.sharded_param.dtype != torch.bfloat16 and bank.sharded_param.ndim == 3:
             return f"{bank._module_info.param_name}: dtype {bank.sharded_param.dtype}"
     return None
 
@@ -311,8 +326,9 @@ def install_expert_grad_all_to_all(groups: list, ranks: list[int]) -> int:
         if reason is not None:
             skipped[reason] = skipped.get(reason, 0) + 1
             continue
-        banks = tuple(params[attr] for attr in attrs)
-        module.expert_grad_owners = ExpertGradOwners(params=banks, group=group, stream=stream)
+        banks = tuple(params[attr] for attr in attrs[:3])
+        biases = tuple(params[attr] for attr in attrs[3:])
+        module.expert_grad_owners = ExpertGradOwners(params=banks, biases=biases, group=group, stream=stream)
         installed += 1
     if dist.get_rank() == 0:
         logger.warning(
