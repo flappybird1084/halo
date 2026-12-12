@@ -36,6 +36,7 @@ class EPGptOssMoELayer(EPMoELayerBase):
     _ROUTER_ATTR = "router"
     # Set by install_expert_grad_all_to_all once FSDP2 shards whole experts of each bank per rank.
     expert_grad_owners: ExpertGradOwners | None = None
+    _warming_expert_gemm = False
 
     def _adopt_expert_compute(self, original_layer: nn.Module, experts: nn.Module) -> None:
         """GptOss latches its own interleaved clamped-SwiGLU combine instead of an activation. ``alpha`` and ``limit``
@@ -207,7 +208,12 @@ class EPGptOssMoELayer(EPMoELayerBase):
     def _warm_expert_gemm(self, device: torch.device, dtype: torch.dtype, hidden: int) -> None:
         """Also the SM120 expert-bias gradient past its chunking threshold, which the warm-up's few rows per expert
         never reach and a long receive would otherwise compile inside the dispatch-to-combine span."""
-        super()._warm_expert_gemm(device, dtype, hidden)
+        # The warm-up's autograd.grad must get its weight gradients back, never an owner's write into ``.grad``.
+        self._warming_expert_gemm = True
+        try:
+            super()._warm_expert_gemm(device, dtype, hidden)
+        finally:
+            self._warming_expert_gemm = False
         attrs = (*self._deinterleaved_gate_up_attrs(), "down_proj")
         biases = [bias for bias in (getattr(self, f"{attr}_bias", None) for attr in attrs) if bias is not None]
         if biases and (self._lowp is None or not self._lowp.enabled) and supports_sm120_kernel(device, dtype):
@@ -226,7 +232,7 @@ class EPGptOssMoELayer(EPMoELayerBase):
         """COLLECTIVE where installed: the sink of this pass's expert weight gradients. The counts are gathered in the
         original pass and kept in the recompute scope, so the recompute and the backward read them without a sync."""
         owners = self.expert_grad_owners
-        if owners is None or not self.training:
+        if owners is None or not self.training or self._warming_expert_gemm:
             return None
         scope = active_recompute_scope()
         if scope is None:
