@@ -474,6 +474,10 @@ def apply_fsdp2_per_layer(
     if config_declares_multimodality(getattr(model, "config", None)):
         for module in {embed_backbone, model}:
             _agree_grad_presence_before_reducing(module)
+    if expert_grad_all_to_all_enabled() and dist.get_rank() == 0:
+        logger.warning(
+            f"Expert-grad all-to-all: layers {layers is not None}, dp mesh {dp_mesh.ndim}-D size {dp_mesh.size()}"
+        )
     if layers is not None and expert_grad_all_to_all_enabled() and dp_mesh.ndim == 1 and dp_mesh.size() > 1:
         install_expert_grad_all_to_all(fsdp2_param_groups(model), dist.get_process_group_ranks(dp_mesh.get_group()))
     return sharded

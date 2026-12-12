@@ -21,7 +21,6 @@ from torch.distributed.fsdp._fully_shard._fsdp_param import FSDPParam
 from halo.env import env_flag, env_float
 from halo.hardware import is_consumer_blackwell_gpu
 from halo.kernels.grouped_mm import grouped_mm_grads
-from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
@@ -233,6 +232,27 @@ class _Plan:
         return self._offsets
 
 
+def _refusal(attrs: tuple[str, ...] | None, params: dict[str, FSDPParam], world: int) -> str | None:
+    """Why a layer's banks cannot take the owner path, or None."""
+    if attrs is None:
+        return "layer declares no plain bf16 grouped banks"
+    missing = [attr for attr in attrs if attr not in params]
+    if missing:
+        return f"banks not FSDP2-managed: {missing} (managed: {sorted(params)})"
+    banks = [params[attr] for attr in attrs]
+    experts = banks[0].sharded_param.shape[0]  # the DTensor's global shape
+    for bank in banks:
+        if bank.fsdp_placement.dim != 0 or bank.is_dtensor:
+            return f"{bank._module_info.param_name}: placement {bank.fsdp_placement}, dtensor {bank.is_dtensor}"
+        if bank.sharded_param.shape[0] != experts or experts % world:
+            return f"{bank._module_info.param_name}: {experts} experts over {world} ranks"
+        if bank.padded_sharded_param_size[0] * world != experts:
+            return f"{bank._module_info.param_name}: padded shard {tuple(bank.padded_sharded_param_size)}"
+        if bank.sharded_param.dtype != torch.bfloat16:
+            return f"{bank._module_info.param_name}: dtype {bank.sharded_param.dtype}"
+    return None
+
+
 def install_expert_grad_all_to_all(groups: list, ranks: list[int]) -> int:
     """COLLECTIVE (creates one process group): give every MoE layer that declares ``expert_grad_bank_attrs`` and
     whose banks FSDP2 shards whole experts per rank its :class:`ExpertGradOwners`; returns how many layers took it."""
@@ -246,29 +266,26 @@ def install_expert_grad_all_to_all(groups: list, ranks: list[int]) -> int:
             by_module.setdefault(id(info.module), {})[info.param_name] = fsdp_param
             modules[id(info.module)] = info.module
     if not modules:
+        if dist.get_rank() == 0:
+            logger.warning("Expert-grad all-to-all: no MoE layer declares its banks")
         return 0
     group = dist.new_group(ranks)
     stream = torch.cuda.Stream()
     installed = 0
+    world = len(ranks)
+    skipped: dict[str, int] = {}
     for key, module in modules.items():
         params = by_module[key]
         attrs = module.expert_grad_bank_attrs()
-        if attrs is None or any(attr not in params for attr in attrs):
+        reason = _refusal(attrs, params, world)
+        if reason is not None:
+            skipped[reason] = skipped.get(reason, 0) + 1
             continue
         banks = tuple(params[attr] for attr in attrs)
-        world = len(ranks)
-        experts = banks[0].sharded_param.shape[0]  # the DTensor's global shape
-        if experts % world or any(
-            bank.fsdp_placement.dim != 0
-            or bank.is_dtensor
-            or bank.sharded_param.shape[0] != experts
-            or bank.padded_sharded_param_size[0] * world != experts
-            or bank.sharded_param.dtype != torch.bfloat16
-            for bank in banks
-        ):
-            continue
         module.expert_grad_owners = ExpertGradOwners(params=banks, group=group, stream=stream)
         installed += 1
-    if installed and is_global_main_process():
-        logger.info(f"    - {installed} MoE layer(s): expert weight gradients summed on their owners over all-to-all")
+    if dist.get_rank() == 0:
+        logger.warning(
+            f"Expert-grad all-to-all: {installed} MoE layer(s) sum expert gradients on their owners; skipped {skipped}"
+        )
     return installed
