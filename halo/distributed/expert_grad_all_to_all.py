@@ -129,8 +129,10 @@ class ExpertGradSink:
         stream.wait_stream(torch.cuda.current_stream())
         received = []
         with torch.cuda.stream(stream):
+            sent = sum(plan.send_splits)
             for operand in operands:
-                operand = operand.contiguous()
+                # Rows past the last group end (unscored or padded slots) belong to no expert.
+                operand = operand[:sent].contiguous()
                 operand.record_stream(stream)
                 out = operand.new_empty(plan.received, operand.shape[1])
                 dist.all_to_all_single(out, operand, plan.recv_splits, plan.send_splits, group=owners.group)
