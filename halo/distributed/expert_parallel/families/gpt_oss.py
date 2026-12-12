@@ -218,7 +218,7 @@ class EPGptOssMoELayer(EPMoELayerBase):
         grouped banks at ``ep_size`` 1 without expert TP, adapters or low-precision compute."""
         if not (self._use_grouped_mm and self.ep_size == 1 and self.expert_tp_size == 1):
             return None
-        if (self._lowp is not None and self._lowp.enabled) or self._expert_adapters_enabled:
+        if (self._lowp is not None and self._lowp.enabled) or self._expert_lora_attrs:
             return None
         return (*self._deinterleaved_gate_up_attrs(), "down_proj")
 
