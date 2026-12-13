@@ -49,6 +49,9 @@ def test_kernels_match_torch_path():
                 assert torch.equal(slots.cpu(), cpu[1]), (dtype, n, fraction, "slots")
                 assert torch.equal(payload.cpu(), cpu[2]), (dtype, n, fraction, "payload")
                 assert torch.equal(out.view(torch.uint8), new.view(torch.uint8)), (dtype, n, fraction, "round trip")
+                in_place = old.clone()
+                bd.apply_changed(in_place, bits, slots, payload, in_place)
+                assert torch.equal(in_place.view(torch.uint8), new.view(torch.uint8)), (dtype, n, fraction, "in place")
 
 
 def test_time_on_an_expert_bank():

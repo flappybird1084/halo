@@ -27,6 +27,7 @@ from halo.distributed.delta_weight_allgather import (
     DeltaWeightAllGather,
     HeldCopyBudget,
     delta_weight_all_gather_enabled,
+    patch_fsdp_all_gather_copy_out,
 )
 from halo.distributed.expert_grad_all_to_all import expert_grad_all_to_all_enabled, install_expert_grad_all_to_all
 from halo.distributed.fp8_weight_allgather import MXFP8WeightAllGather, fp8_weight_all_gather_enabled
@@ -191,6 +192,7 @@ def _install_delta_weight_all_gather(module: nn.Module, name: str, budget: HeldC
     group = module._get_fsdp_state()._fsdp_param_group
     if group is None:
         return False
+    patch_fsdp_all_gather_copy_out()
     module.set_custom_all_gather(DeltaWeightAllGather(group.fsdp_params, name, budget))
     return True
 
