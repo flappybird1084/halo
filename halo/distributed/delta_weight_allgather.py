@@ -14,6 +14,7 @@ import logging
 
 import torch
 import torch.distributed as dist
+from torch.distributed.fsdp._fully_shard import _fsdp_param_group
 from torch.distributed.fsdp._fully_shard._fsdp_api import AllGather
 
 from halo.env import env_flag, env_float
@@ -34,6 +35,10 @@ DELTA_WEIGHT_ALLGATHER_ENV = "HALO_DELTA_WEIGHT_ALLGATHER"
 DENSE_FRACTION = 0.9
 _LOGGED_GATHERS = {1, 2, 3, 5, 10, 20, 50, 100}
 DELTA_WEIGHT_ALLGATHER_RESERVE_ENV = "HALO_DELTA_WEIGHT_ALLGATHER_RESERVE_GIB"
+_FSDP_COPY_OUT = _fsdp_param_group.foreach_all_gather_copy_out
+
+# Each delta gather by its group's first parameter, which FSDP2's copy-out is handed.
+_in_place_groups: dict[int, DeltaWeightAllGather] = {}
 
 
 def delta_weight_all_gather_enabled() -> bool:
@@ -101,6 +106,25 @@ class HeldCopyBudget:
         return now + coming <= self.anchor or self.reserved() + coming <= room
 
 
+def _copy_out_unless_filled(all_gather_result, fsdp_params, group) -> None:
+    """FSDP2's copy-out, except after a delta gather that rebuilt the gather outputs in place: then only the wait on
+    the gather."""
+    comm = _in_place_groups.get(id(fsdp_params[0])) if fsdp_params else None
+    if comm is None or not comm.filled_in_place:
+        _FSDP_COPY_OUT(all_gather_result, fsdp_params, group)
+        return
+    comm.filled_in_place = False
+    if all_gather_result.all_gather_event is not None:
+        torch.accelerator.current_stream().wait_event(all_gather_result.all_gather_event)
+    if isinstance(all_gather_result.all_gather_work, dist.distributed_c10d.Work):
+        all_gather_result.all_gather_work.wait()
+
+
+def patch_fsdp_all_gather_copy_out() -> None:
+    """Route FSDP2's all-gather copy-out through :func:`_copy_out_unless_filled`; idempotent."""
+    _fsdp_param_group.foreach_all_gather_copy_out = _copy_out_unless_filled
+
+
 def _escape_base(totals: list[list[int]]) -> int:
     """Byte where a rank's escaped values start: after all its change bytes, 16-aligned."""
     return -(-sum(changed for changed, _ in totals) // 16) * 16
@@ -120,12 +144,20 @@ class DeltaWeightAllGather(AllGather):
         self.shard_bytes = 0
         self._keeping: bool | None = None  # this reshard's decision, made at its first parameter
         self._freed = 0
+        self.filled_in_place = False  # this gather rebuilt the held buffers, so FSDP2's copy-out must not run
+        _in_place_groups[id(fsdp_params[0])] = self
         self.stats = {"dense": 0, "delta": 0, "sent": 0, "dense_bytes": 0, "kept": 0, "freed": 0}
 
     def allocate(self, size, *, dtype, device):
         return torch.empty(*size, dtype=dtype, device=device)
 
     def __call__(self, output_tensor, input_tensor, group, async_op=False):
+        if self.filled_in_place:
+            raise RuntimeError(
+                f"Delta weight all-gather {self.name}: the last in-place gather was never waited on through FSDP2's "
+                "copy-out, so the held weights may have been overwritten from the gather buffer. Call "
+                "patch_fsdp_all_gather_copy_out before the first unshard, or unset HALO_DELTA_WEIGHT_ALLGATHER."
+            )
         self.budget.start_step()
         if self.supported is None:
             self.supported = supports_delta_weight_all_gather(self.fsdp_params)
@@ -197,18 +229,24 @@ class DeltaWeightAllGather(AllGather):
             escape_start += escaped
         recv = torch.empty(world * send_bytes, dtype=torch.uint8, device=input_tensor.device)
         dist.all_gather_into_tensor(recv, send, group=group)
-        out = output_tensor.view(world, -1)
-        for source in range(world):
-            if source == rank:
-                out[source].copy_(input_tensor)
-                continue
-            block = recv[source * send_bytes : (source + 1) * send_bytes]
-            src_slots = [slot.view(2, -1) for slot in block[bits.numel() : head].view(torch.int64).split(block_sizes)]
-            src_values = block[head:]
-            for buf, size, b, slot, dst in zip(
-                held, sizes, block[: bits.numel()].split(bit_sizes), src_slots, out[source].split(sizes), strict=True
-            ):
-                apply_changed(buf.view(world, size)[source], b, slot, src_values, dst)
+        # The held buffers are the parameters' gather outputs: rebuilt in place, they need no copy-out.
+        with torch.autograd._unsafe_preserve_version_counter(tuple(held)):
+            for source in range(world):
+                if source == rank:
+                    for buf, size, n in zip(held, sizes, input_tensor.split(sizes), strict=True):
+                        buf.view(world, size)[rank].copy_(n)
+                    continue
+                block = recv[source * send_bytes : (source + 1) * send_bytes]
+                src_slots = [
+                    slot.view(2, -1) for slot in block[bits.numel() : head].view(torch.int64).split(block_sizes)
+                ]
+                src_values = block[head:]
+                for buf, size, b, slot in zip(
+                    held, sizes, block[: bits.numel()].split(bit_sizes), src_slots, strict=True
+                ):
+                    row = buf.view(world, size)[source]
+                    apply_changed(row, b, slot, src_values, row)
+        self.filled_in_place = True
         return None
 
     def _hold_at_reshard(self, fsdp_param) -> None:

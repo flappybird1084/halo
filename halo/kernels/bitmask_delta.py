@@ -68,7 +68,7 @@ def _pack_kernel(old, new, bits, slots, narrow, whole, n, n_blocks, LIMIT: tl.co
 
 
 @triton.jit
-def _apply_kernel(old, bits, slots, narrow, whole, out, n, n_blocks, BLOCK: tl.constexpr):
+def _apply_kernel(old, bits, slots, narrow, whole, out, n, n_blocks, IN_PLACE: tl.constexpr, BLOCK: tl.constexpr):
     pid = tl.program_id(0)
     offs = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     inb = offs < n
@@ -80,10 +80,14 @@ def _apply_kernel(old, bits, slots, narrow, whole, out, n, n_blocks, BLOCK: tl.c
     step = tl.load(narrow + narrow_start + rank, mask=changed, other=0).to(tl.int32)
     far = (changed & (step == -128)).to(tl.int32)
     escape_rank = (tl.cumsum(far, axis=0) - far).to(tl.int64)
-    a = tl.load(old + offs, mask=inb, other=0)
+    # In place, an unchanged element is already right: only the changed ones are read and written.
+    a = tl.load(old + offs, mask=changed if IN_PLACE else inb, other=0)
     escaped = tl.load(whole + escape_start + escape_rank, mask=far == 1, other=0)
     v = tl.where(far == 1, escaped, (a.to(tl.int64) + step.to(tl.int64)).to(a.dtype))
-    tl.store(out + offs, tl.where(changed, v, a), mask=inb)
+    if IN_PLACE:
+        tl.store(out + offs, v, mask=changed)
+    else:
+        tl.store(out + offs, tl.where(changed, v, a), mask=inb)
 
 
 def _unpack(bits: torch.Tensor, n: int) -> torch.Tensor:
@@ -161,7 +165,16 @@ def apply_changed(
     narrow, whole = _payload_views(payload, itemsize)
     if out.is_cuda:
         _apply_kernel[(slots.shape[1],)](
-            _as_int(old), bits, slots, narrow, whole, _as_int(out), n, slots.shape[1], BLOCK=BLOCK
+            _as_int(old),
+            bits,
+            slots,
+            narrow,
+            whole,
+            _as_int(out),
+            n,
+            slots.shape[1],
+            IN_PLACE=old.data_ptr() == out.data_ptr(),
+            BLOCK=BLOCK,
         )
         return
     a = _as_int(old).long()
