@@ -14,6 +14,7 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from halo.env import env_flag
 from halo.hardware import is_blackwell_gpu, is_consumer_blackwell_gpu
 from halo.kernels.fp32_matmul import bmm_fp32, to_autocast_dtype
+from halo.kernels.mask_intervals import key_counts
 from halo.log import warn_once
 from halo.models.attention.gpt_oss_sinks import RESOLVED_SINKS_RESET_ATTR, uses_gpt_oss_sinks
 from halo.models.attention.layout import AttentionCall, attention_call, attention_calls, has_sliding_window_layers
@@ -91,6 +92,12 @@ def key_intervals(allowed: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | 
     """Per query, the first and last key of a boolean ``[Q, K]`` mask as int32 ``[Q]`` tensors (an empty row gets
     ``first = K``, ``last = -1``), or ``None`` when some query's keys are not one contiguous run."""
     q_len, kv_len = allowed.shape
+    if allowed.is_cuda:
+        lo, count, runs = key_counts(allowed)
+        if not (runs <= 1).all().item():  # one host sync per mask, which every sliding layer of a forward shares
+            return None
+        empty = count == 0
+        return torch.where(empty, kv_len, lo), torch.where(empty, -1, lo + count - 1)
     first = torch.empty(q_len, dtype=torch.int32, device=allowed.device)
     last = torch.empty_like(first)
     contiguous = torch.ones((), dtype=torch.bool, device=allowed.device)
