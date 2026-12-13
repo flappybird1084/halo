@@ -176,6 +176,9 @@ class EPGptOssMoELayer(EPMoELayerBase):
             and (self._lowp is None or not self._lowp.enabled)
             and not (self._expert_adapters_enabled and self._expert_lora_attrs)
             and runs_sm120_kernel(tokens, banks[0], experts)
+            # The lean Functions compute every weight gradient locally, so a layer whose owners sum them takes the
+            # path that hands them its sink.
+            and self.expert_grad_owners is None
         )
         if serves and not expert_ffn_sm120.lean_backward_enabled():
             # The sorted tokens, the combine and a dropped expert output, less the tokens themselves where the

@@ -29,10 +29,11 @@ from halo.distributed.parallelism_config import ParallelismConfig
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
 from halo.entrypoints.data_setup import carry_image_refusal_above_adapters, reject_pp_media_placeholder_rows
 from halo.entrypoints.run_setup import configure_training_run, install_log_tee, prepare_distributed_resume
-from halo.env import env_flag, nccl_timeout
+from halo.env import nccl_timeout
 from halo.log import configure_training_logging
 from halo.model_loading.parallel.peft_setup import split_expert_lora_targets
 from halo.models.attention.selection import effective_attn_implementation, enable_flash_attention_deterministic
+from halo.models.gradient_checkpointing_plan import env_plans_checkpointing
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.moe.balancing import BIAS_UPDATE_MODES
 from halo.runtime.collectives import broadcast_from_rank0
@@ -240,7 +241,7 @@ def configure_balancing_and_build_callbacks(
         max_seq_len=max_seq_len,
     )
     # The env switch plans every run that checkpoints and can take a plan; the config's ``auto`` raises on a refusal.
-    env_plan = env_flag("HALO_GRADIENT_CHECKPOINTING_PLAN") and training_config.gradient_checkpointing
+    env_plan = env_plans_checkpointing() and training_config.gradient_checkpointing
     if args.gradient_checkpointing_plan == "auto" or env_plan:
         try:
             callbacks.append(
