@@ -28,7 +28,6 @@ from halo.distributed.grad_reduce import GRAD_BUCKET_MB
 from halo.distributed.sparse_embedding_comm import SPARSE_EMBEDDING_COMM_ENV, sparse_embedding_comm_enabled
 from halo.env import (
     adamw_moment_bits,
-    env_flag,
     env_float,
     fs_probe_timeout,
     nccl_timeout,
@@ -39,6 +38,7 @@ from halo.kernels.expert_ffn_sm120 import DROP_EXPERT_OUTPUT, lean_backward_forc
 from halo.model_loading.dtype import resolved_float32_matmul_precision
 from halo.models.attention.sdpa_flex_sliding import flex_sliding_enabled
 from halo.models.attention.selection import FLASH_ATTENTION_DETERMINISTIC_ENV, flash_attention_deterministic
+from halo.models.gradient_checkpointing_plan import GRADIENT_CHECKPOINTING_PLAN_ENV, env_plans_checkpointing
 from halo.runtime.consensus import reject_divergent_settings
 from halo.runtime.ranks import has_process_group
 from halo.weight_sync.parity_probe import resolve_parity_probe_mode
@@ -73,7 +73,7 @@ def rank_uniform_settings() -> dict[str, object]:
         EXPERT_GRAD_ALL_TO_ALL_ENV: expert_grad_all_to_all_enabled(),
         EXPERT_GRAD_ALL_TO_ALL_MAX_FRACTION_ENV: expert_grad_all_to_all_max_fraction(),
         "HALO_ADAMW_MOMENT_BITS": adamw_moment_bits(),
-        "HALO_GRADIENT_CHECKPOINTING_PLAN": env_flag("HALO_GRADIENT_CHECKPOINTING_PLAN"),
+        GRADIENT_CHECKPOINTING_PLAN_ENV: env_plans_checkpointing(),
         "HALO_GRADIENT_CHECKPOINTING_PLAN_BUDGET_FRACTION": env_float(
             "HALO_GRADIENT_CHECKPOINTING_PLAN_BUDGET_FRACTION", None
         ),

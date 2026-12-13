@@ -9,7 +9,8 @@ from typing import Any
 import torch
 from transformers.modeling_layers import GradientCheckpointingLayer
 
-from halo.env import env_float
+from halo.env import env_flag, env_float
+from halo.hardware import is_consumer_blackwell_gpu
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers
 from halo.models.introspection.unwrapping import base_transformers_model
 
@@ -19,6 +20,7 @@ CHECKPOINTING_OFF = 0
 # step, so an EP group plans with more headroom than its measured step showed.
 DENSE_BUDGET_FRACTION = 0.85
 EP_BUDGET_FRACTION = 0.75
+GRADIENT_CHECKPOINTING_PLAN_ENV = "HALO_GRADIENT_CHECKPOINTING_PLAN"
 PLAN_OFF_REMEDY = (
     "Set gradient_checkpointing_plan: off (with gradient_checkpointing_kwargs.every_n_layers for a fixed policy)"
 )
@@ -119,6 +121,12 @@ def reject_unplannable_run(ctx: PlanContext) -> None:
             f"gradient_checkpointing_plan: auto is refused for this run: {'; '.join(reasons)}. {PLAN_OFF_REMEDY}, "
             "or change what a reason names."
         )
+
+
+def env_plans_checkpointing() -> bool:
+    """Whether a run that sets ``gradient_checkpointing`` plans its layers without ``gradient_checkpointing_plan: auto``.
+    On by default on SM12x (RTX PRO 6000), whose ZeRO-2 runs keep most of the card free at short lengths."""
+    return env_flag(GRADIENT_CHECKPOINTING_PLAN_ENV, is_consumer_blackwell_gpu())
 
 
 def is_layer_checkpointed(index: int, every_n_layers: int) -> bool:
