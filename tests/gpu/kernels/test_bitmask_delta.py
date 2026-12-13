@@ -72,10 +72,62 @@ def test_time_on_an_expert_bank():
     )
 
 
+def _group_round_trip(device: str, dtype: torch.dtype, sizes: list[int], world: int) -> list[torch.Tensor]:
+    """Every rank packs its shards of a group against the held copies, the blocks travel side by side, and rank 0
+    rebuilds its held copies in place: they must equal every rank's new shards."""
+    g = torch.Generator().manual_seed(len(sizes) * 7 + world)
+    old = [(torch.randn(world * size, generator=g) * 0.02).to(dtype) for size in sizes]
+    new = []
+    for buf in old:
+        shard = buf.clone()
+        as_int = shard.view(torch.int16 if dtype.itemsize == 2 else torch.int32)
+        picked = torch.rand(shard.numel(), generator=g) < 0.2
+        as_int[picked] += torch.randint(-3, 4, (int(picked.sum()),), generator=g).to(as_int.dtype)
+        far = torch.rand(shard.numel(), generator=g) < 0.01
+        shard[far] = (shard[far].float() * 3 + 0.5).to(dtype)
+        new.append(shard)
+    flat = [torch.cat([shard.view(world, size)[r] for shard, size in zip(new, sizes)]) for r in range(world)]
+    held = [buf.to(device) for buf in old]
+    table = bd.ShardTable(held, sizes)
+    itemsize = dtype.itemsize
+    blocks = []
+    for r in range(world):
+        bits = torch.empty(table.bitmap_bytes(), dtype=torch.uint8, device=device)
+        stats = bd.changed_bits_multi(table, r, flat[r].to(device), bits).to(torch.int64)
+        ends = torch.cumsum(stats, 1)
+        changed, escaped = (int(v) for v in ends[:, -1])
+        head = bits.numel() + 16 * table.n_blocks
+        base = -(-changed // 16) * 16
+        send = torch.zeros(head + base + itemsize * escaped, dtype=torch.uint8, device=device)
+        send[: bits.numel()] = bits
+        slots = send[bits.numel() : head].view(torch.int64).view(2, -1)
+        slots.copy_(ends - stats)
+        slots[1] += base // itemsize
+        bd.pack_changed_multi(table, r, flat[r].to(device), bits, slots, send[head:])
+        blocks.append(send)
+    send_bytes = -(-max(b.numel() for b in blocks) // 16) * 16
+    recv = torch.zeros(world * send_bytes, dtype=torch.uint8, device=device)
+    for r, b in enumerate(blocks):
+        recv[r * send_bytes : r * send_bytes + b.numel()] = b
+    bd.apply_changed_multi(table, 0, world, flat[0].to(device), recv, send_bytes, bits.numel() + 16 * table.n_blocks)
+    for buf, shard in zip(held, new):
+        assert torch.equal(buf.cpu().view(torch.uint8), shard.view(torch.uint8)), (dtype, sizes, world)
+    return held
+
+
+def test_group_codec_rebuilds_every_shard():
+    for dtype in (torch.bfloat16, torch.float32):
+        for sizes, world in (([1000, 1024, 5], 3), ([2880 * 33, 7, 4096 + 1], 8), ([1], 2)):
+            cuda = _group_round_trip("cuda", dtype, sizes, world)
+            cpu = _group_round_trip("cpu", dtype, sizes, world)
+            assert all(torch.equal(a.cpu(), b) for a, b in zip(cuda, cpu))
+
+
 @gpu_test_main(exact_world_size=1, prefix="bitmask_delta", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
     record_check(checks, "kernels_match_torch_path", test_kernels_match_torch_path)
+    record_check(checks, "group_codec_rebuilds_every_shard", test_group_codec_rebuilds_every_shard)
     record_check(checks, "time_on_an_expert_bank", test_time_on_an_expert_bank)
     return {"checks": checks}
 

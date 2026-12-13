@@ -19,13 +19,7 @@ from torch.distributed.fsdp._fully_shard._fsdp_api import AllGather
 
 from halo.env import env_flag, env_float
 from halo.hardware import is_consumer_blackwell_gpu
-from halo.kernels.bitmask_delta import (
-    apply_changed,
-    bitmap_bytes,
-    block_slots,
-    changed_bits,
-    pack_changed,
-)
+from halo.kernels.bitmask_delta import ShardTable, apply_changed_multi, changed_bits_multi, pack_changed_multi
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -125,9 +119,9 @@ def patch_fsdp_all_gather_copy_out() -> None:
     _fsdp_param_group.foreach_all_gather_copy_out = _copy_out_unless_filled
 
 
-def _escape_base(totals: list[list[int]]) -> int:
-    """Byte where a rank's escaped values start: after all its change bytes, 16-aligned."""
-    return -(-sum(changed for changed, _ in totals) // 16) * 16
+def _escape_base(changed: int) -> int:
+    """Byte where a rank's escaped values start: after its ``changed`` change bytes, 16-aligned."""
+    return -(-changed // 16) * 16
 
 
 class DeltaWeightAllGather(AllGather):
@@ -144,6 +138,7 @@ class DeltaWeightAllGather(AllGather):
         self.shard_bytes = 0
         self._keeping: bool | None = None  # this reshard's decision, made at its first parameter
         self._freed = 0
+        self._table: ShardTable | None = None
         self.filled_in_place = False  # this gather rebuilt the held buffers, so FSDP2's copy-out must not run
         _in_place_groups[id(fsdp_params[0])] = self
         self.stats = {"dense": 0, "delta": 0, "sent": 0, "dense_bytes": 0, "kept": 0, "freed": 0}
@@ -177,75 +172,40 @@ class DeltaWeightAllGather(AllGather):
         # Whether a rank still holds its copy is rank-local, so it rides on the count exchange as a -1: every rank
         # then takes the same path.
         held = self._held(world, sizes, input_tensor)
-        bit_sizes = [bitmap_bytes(size) for size in sizes]
-        bits = torch.empty(sum(bit_sizes), dtype=torch.uint8, device=input_tensor.device)
-        offsets = []
         if held is None:
-            local = torch.full((len(sizes), 2), -1, dtype=torch.int64, device=input_tensor.device)
+            local = torch.full((2,), -1, dtype=torch.int64, device=input_tensor.device)
         else:
-            totals = []
-            for buf, size, n, b in zip(held, sizes, input_tensor.split(sizes), bits.split(bit_sizes), strict=True):
-                slots, total = block_slots(changed_bits(buf.view(world, size)[rank], n, b))
-                offsets.append(slots)
-                totals.append(total)
-            local = torch.stack(totals)
-        every = torch.empty(world * len(sizes) * 2, dtype=torch.int64, device=local.device)
-        dist.all_gather_into_tensor(every, local.view(-1), group=group)
-        counts = every.view(world, len(sizes), 2).tolist()
-        if any(count < 0 for row in counts for pair in row for count in pair):
+            table = self._shard_table(held, sizes)
+            bits = torch.empty(table.bitmap_bytes(), dtype=torch.uint8, device=input_tensor.device)
+            stats = changed_bits_multi(table, rank, input_tensor, bits).to(torch.int64)
+            ends = torch.cumsum(stats, 1)
+            local = ends[:, -1]
+        every = torch.empty(world * 2, dtype=torch.int64, device=local.device)
+        dist.all_gather_into_tensor(every, local, group=group)
+        counts = every.view(world, 2).tolist()
+        if any(count < 0 for pair in counts for count in pair):
             return self._dense(output_tensor, input_tensor, group)
         itemsize = input_tensor.element_size()
         # Payload: the bitmaps, each block's first change byte and first escaped value (so a receiver needs no scan),
         # every change byte, then the escaped values.
-        blocks = sum(offs.shape[1] for offs in offsets)
-        head = bits.numel() + 16 * blocks
-
-        most = max(_escape_base(row) + itemsize * sum(pair[1] for pair in row) for row in counts)
+        head = bits.numel() + 16 * table.n_blocks
+        most = max(_escape_base(changed) + itemsize * escaped for changed, escaped in counts)
         send_bytes = -(-(head + most) // 16) * 16  # each rank's block starts aligned for its int64 slots
         if send_bytes >= DENSE_FRACTION * input_tensor.numel() * itemsize:
             return self._dense(output_tensor, input_tensor, group)
         self._record(world * send_bytes, world * input_tensor.numel() * itemsize)
         send = torch.empty(send_bytes, dtype=torch.uint8, device=input_tensor.device)
         send[: bits.numel()] = bits
-        slots = send[bits.numel() : head].view(torch.int64)
-        values = send[head:]
-        block_sizes = [offs.numel() for offs in offsets]
-        narrow_start, escape_start = 0, _escape_base(counts[rank]) // itemsize
-        for buf, size, n, b, offs, slot, (changed, escaped) in zip(
-            held,
-            sizes,
-            input_tensor.split(sizes),
-            bits.split(bit_sizes),
-            offsets,
-            slots.split(block_sizes),
-            counts[rank],
-            strict=True,
-        ):
-            slot = slot.view(2, -1)
-            torch.add(offs[0], narrow_start, out=slot[0])
-            torch.add(offs[1], escape_start, out=slot[1])
-            pack_changed(buf.view(world, size)[rank], n, b, slot, values)
-            narrow_start += changed
-            escape_start += escaped
+        slots = send[bits.numel() : head].view(torch.int64).view(2, -1)
+        torch.sub(ends[0], stats[0], out=slots[0])
+        torch.sub(ends[1], stats[1], out=slots[1])
+        slots[1] += _escape_base(counts[rank][0]) // itemsize
+        pack_changed_multi(table, rank, input_tensor, bits, slots, send[head:])
         recv = torch.empty(world * send_bytes, dtype=torch.uint8, device=input_tensor.device)
         dist.all_gather_into_tensor(recv, send, group=group)
         # The held buffers are the parameters' gather outputs: rebuilt in place, they need no copy-out.
         with torch.autograd._unsafe_preserve_version_counter(tuple(held)):
-            for source in range(world):
-                if source == rank:
-                    for buf, size, n in zip(held, sizes, input_tensor.split(sizes), strict=True):
-                        buf.view(world, size)[rank].copy_(n)
-                    continue
-                block = recv[source * send_bytes : (source + 1) * send_bytes]
-                src_slots = [
-                    slot.view(2, -1) for slot in block[bits.numel() : head].view(torch.int64).split(block_sizes)
-                ]
-                src_values = block[head:]
-                for buf, size, b, slot in zip(
-                    held, sizes, block[: bits.numel()].split(bit_sizes), src_slots, strict=True
-                ):
-                    row = buf.view(world, size)[source]
-                    apply_changed(row, b, slot, src_values, row)
+            apply_changed_multi(table, rank, world, input_tensor, recv, send_bytes, head)
         self.filled_in_place = True
         return None
 
@@ -264,6 +224,13 @@ class DeltaWeightAllGather(AllGather):
                 self._keeping, self._freed = None, 0
 
         fsdp_param.free_unsharded_param = free_unless_kept
+
+    def _shard_table(self, held: list[torch.Tensor], sizes: list[int]) -> ShardTable:
+        """The group's block table, rebuilt only when a held buffer moved."""
+        key = tuple(buf.data_ptr() for buf in held)
+        if self._table is None or self._table.key != key:
+            self._table = ShardTable(held, sizes)
+        return self._table
 
     def _held(self, world: int, sizes: list[int], input_tensor: torch.Tensor) -> list[torch.Tensor] | None:
         """The buffers the last gather filled, or None when this rank has none to diff against: a parameter re-created
