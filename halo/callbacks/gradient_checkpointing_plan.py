@@ -17,6 +17,7 @@ from transformers import TrainerCallback
 
 from halo.checkpoint.atomic import staged_file
 from halo.checkpoint.format import RUN_PLAN_FILE
+from halo.distributed.delta_weight_allgather import delta_weight_all_gather_enabled
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.hardware import detect_gpu_model
 from halo.kernels import expert_ffn_sm120
@@ -382,6 +383,10 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         lean_backward = policies.index(lean_every_n) < policies.index(every_n)
         if lean_backward:
             world, every_n, predicted = lean_world, lean_every_n, lean_predicted
+        if delta_weight_all_gather_enabled() and every_n not in (CHECKPOINTING_OFF, 1):
+            # A partial plan fills the room the delta gather's held copies need, so they free and the next step
+            # gathers dense, which costs more than the recompute saved: all layers or none.
+            every_n, predicted, lean_backward = 1, world.peak, False
         expert_ffn_sm120.plan_lean_backward(lean_backward)
         self.plan = GradientCheckpointingPlan(every_n_layers=every_n, fingerprint=self.context.fingerprint)
         agree_plan(self.plan)
