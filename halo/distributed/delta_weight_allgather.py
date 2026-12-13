@@ -102,13 +102,18 @@ class HeldCopyBudget:
 
 def _copy_out_unless_filled(all_gather_result, fsdp_params, group) -> None:
     """FSDP2's copy-out, except after a delta gather that rebuilt the gather outputs in place: then only the wait on
-    the gather."""
+    the rebuild."""
     comm = _in_place_groups.get(id(fsdp_params[0])) if fsdp_params else None
     if comm is None or not comm.filled_in_place:
         _FSDP_COPY_OUT(all_gather_result, fsdp_params, group)
         return
     comm.filled_in_place = False
-    if all_gather_result.all_gather_event is not None:
+    # Waiting on the gather's own event left the forward reading half-rebuilt weights on 2 GPUs; an event recorded
+    # right after the rebuild orders it.
+    if comm.filled_event is not None:
+        torch.cuda.current_stream().wait_event(comm.filled_event)
+        comm.filled_event = None
+    elif all_gather_result.all_gather_event is not None:
         torch.accelerator.current_stream().wait_event(all_gather_result.all_gather_event)
     if isinstance(all_gather_result.all_gather_work, dist.distributed_c10d.Work):
         all_gather_result.all_gather_work.wait()
@@ -140,6 +145,7 @@ class DeltaWeightAllGather(AllGather):
         self._freed = 0
         self._table: ShardTable | None = None
         self.filled_in_place = False  # this gather rebuilt the held buffers, so FSDP2's copy-out must not run
+        self.filled_event: torch.cuda.Event | None = None  # recorded after the in-place rebuild, on CUDA
         _in_place_groups[id(fsdp_params[0])] = self
         self.stats = {"dense": 0, "delta": 0, "sent": 0, "dense_bytes": 0, "kept": 0, "freed": 0}
 
@@ -206,6 +212,9 @@ class DeltaWeightAllGather(AllGather):
         # The held buffers are the parameters' gather outputs: rebuilt in place, they need no copy-out.
         with torch.autograd._unsafe_preserve_version_counter(tuple(held)):
             apply_changed_multi(table, rank, world, input_tensor, recv, send_bytes, head)
+        if input_tensor.is_cuda:
+            self.filled_event = torch.cuda.Event()
+            self.filled_event.record()
         self.filled_in_place = True
         return None
 
