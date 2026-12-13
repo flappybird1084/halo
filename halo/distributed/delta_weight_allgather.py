@@ -179,7 +179,7 @@ class DeltaWeightAllGather(AllGather):
             bits = torch.empty(table.bitmap_bytes(), dtype=torch.uint8, device=input_tensor.device)
             stats = changed_bits_multi(table, rank, input_tensor, bits).to(torch.int64)
             ends = torch.cumsum(stats, 1)
-            local = ends[:, -1]
+            local = ends[:, -1].contiguous()
         every = torch.empty(world * 2, dtype=torch.int64, device=local.device)
         dist.all_gather_into_tensor(every, local, group=group)
         counts = every.view(world, 2).tolist()
