@@ -32,6 +32,7 @@ DELTA_WEIGHT_ALLGATHER_RESERVE_ENV = "HALO_DELTA_WEIGHT_ALLGATHER_RESERVE_GIB"
 _FSDP_COPY_OUT = _fsdp_param_group.foreach_all_gather_copy_out
 
 # Each delta gather by its group's first parameter, which FSDP2's copy-out is handed.
+DELTA_WEIGHT_ALLGATHER_PREFETCH_ENV = "HALO_DELTA_WEIGHT_ALLGATHER_PREFETCH"
 _in_place_groups: dict[int, DeltaWeightAllGather] = {}
 
 
@@ -39,6 +40,13 @@ def delta_weight_all_gather_enabled() -> bool:
     """On by default on SM12x (RTX PRO 6000), whose GPUs share only PCIe; elsewhere NVLink makes the dense gather
     cheaper than the bitmap passes."""
     return env_flag(DELTA_WEIGHT_ALLGATHER_ENV, is_consumer_blackwell_gpu())
+
+
+def delta_weight_all_gather_prefetch_enabled() -> bool:
+    """On by default: a unit whose held copy is gone gathers dense, which at long rows outlasts a unit's compute, so
+    its gather starts two units early. Units that gather deltas keep FSDP2's order: an early delta gather's count
+    exchange would stall the host behind the previous unit's payload."""
+    return env_flag(DELTA_WEIGHT_ALLGATHER_PREFETCH_ENV, True)
 
 
 def supports_delta_weight_all_gather(fsdp_params: list) -> bool:
@@ -217,6 +225,19 @@ class DeltaWeightAllGather(AllGather):
             self.filled_event.record()
         self.filled_in_place = True
         return None
+
+    def holds_copy(self) -> bool:
+        """Whether this rank's next gather can send deltas: armed, supported and still holding every gathered buffer."""
+        if not (self.armed and self.supported):
+            return False
+        for fsdp_param in self.fsdp_params:
+            outputs = getattr(fsdp_param, "all_gather_outputs", [])
+            if (
+                len(outputs) != 1
+                or outputs[0].untyped_storage().nbytes() < outputs[0].numel() * outputs[0].element_size()
+            ):
+                return False
+        return True
 
     def _hold_at_reshard(self, fsdp_param) -> None:
         """Reshard re-registers the sharded parameter and, unless the budget says no, keeps the gathered buffer."""

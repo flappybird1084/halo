@@ -27,6 +27,7 @@ from halo.distributed.delta_weight_allgather import (
     DeltaWeightAllGather,
     HeldCopyBudget,
     delta_weight_all_gather_enabled,
+    delta_weight_all_gather_prefetch_enabled,
     patch_fsdp_all_gather_copy_out,
 )
 from halo.distributed.expert_grad_all_to_all import expert_grad_all_to_all_enabled, install_expert_grad_all_to_all
@@ -187,14 +188,45 @@ def _uniform_dtype_split(layer: nn.Module, left_out: "IdentityParamSet") -> list
     return min((split_below(layer, dtype) for dtype in candidates), key=len)
 
 
-def _install_delta_weight_all_gather(module: nn.Module, name: str, budget: HeldCopyBudget) -> bool:
-    """Give ``module``'s shard group the changed-weights all-gather; False when it holds no parameter."""
+def _install_delta_weight_all_gather(
+    module: nn.Module, name: str, budget: HeldCopyBudget
+) -> DeltaWeightAllGather | None:
+    """Give ``module``'s shard group the changed-weights all-gather; None when it holds no parameter."""
     group = module._get_fsdp_state()._fsdp_param_group
     if group is None:
-        return False
+        return None
     patch_fsdp_all_gather_copy_out()
-    module.set_custom_all_gather(DeltaWeightAllGather(group.fsdp_params, name, budget))
-    return True
+    comm = DeltaWeightAllGather(group.fsdp_params, name, budget)
+    module.set_custom_all_gather(comm)
+    return comm
+
+
+def _install_dense_gather_prefetch(heads: list[nn.Module], comms: list[DeltaWeightAllGather], group) -> None:
+    """Collective once per forward, at the first unit: ranks agree which units gather dense (any rank without its held
+    copy makes the unit dense), then each unit's pre-forward starts the gathers up to a dense unit two ahead, in unit
+    order on every rank so the collectives stay matched."""
+    dense: list[bool] = [False] * len(heads)
+
+    def agree_dense(module, args) -> None:
+        if is_bw():  # a recompute replays the forward, and the backward has already resharded later units
+            return
+        held = torch.tensor(
+            [comm.holds_copy() for comm in comms], dtype=torch.int32, device=torch.cuda.current_device()
+        )
+        dist.all_reduce(held, op=dist.ReduceOp.MIN, group=group)
+        dense[:] = [not kept for kept in held.tolist()]
+
+    def prefetch_for(index: int):
+        def prefetch(module, args) -> None:
+            if not is_bw() and index + 2 < len(heads) and dense[index + 2]:
+                for ahead in (index + 1, index + 2):
+                    FSDPParamGroup._prefetch_unshard(heads[ahead]._get_fsdp_state()._fsdp_param_group, "forward")
+
+        return prefetch
+
+    heads[0].register_forward_pre_hook(agree_dense)
+    for index, head in enumerate(heads):
+        head.register_forward_pre_hook(prefetch_for(index))
 
 
 def _find_sparse_embedding(
@@ -427,16 +459,24 @@ def apply_fsdp2_per_layer(
         )
         held_copies = HeldCopyBudget() if delta_gather else None
         fp8_gather = MXFP8WeightAllGather() if fp8_weight_all_gather_enabled() and dp_mesh.size() > 1 else None
+        unit_heads: list[nn.Module] = []
+        unit_comms: list[DeltaWeightAllGather] = []
         for unit in units:
             unit_layers = [layers[index] for index in unit]
+            unit_heads.append(unit_layers[0])
             for index in unit:
                 split_off += [type(module).__name__ for module in splits[index]]
                 for module in splits[index]:
                     _shard(module, reserved=root_reserved)
             _shard(*unit_layers, reserved=root_reserved)
-            delta_installed = delta_gather and _install_delta_weight_all_gather(
-                unit_layers[0], f"unit {unit[0]}", held_copies
+            comm = (
+                _install_delta_weight_all_gather(unit_layers[0], f"unit {unit[0]}", held_copies)
+                if delta_gather
+                else None
             )
+            delta_installed = comm is not None
+            if delta_installed:
+                unit_comms.append(comm)
             if not delta_installed and fp8_gather is not None:
                 # Opt-in: the unit's bf16 weights cross the wire as MXFP8 (masters, grads and optimizer stay bf16).
                 unit_layers[0].set_custom_all_gather(fp8_gather)
@@ -446,6 +486,8 @@ def apply_fsdp2_per_layer(
                 if splits[index]:
                     _unshard_with_layer(layers[index], splits[index])
             sharded += 1 + sum(len(splits[index]) for index in unit)
+        if delta_gather and delta_weight_all_gather_prefetch_enabled() and len(unit_comms) == len(unit_heads) > 2:
+            _install_dense_gather_prefetch(unit_heads, unit_comms, dp_mesh.get_group())
         embedding = _find_sparse_embedding(model, embed_backbone, dp_mesh, _left_out((embed_backbone,), root_reserved))
         if embedding is not None:
             _shard(embedding, reserved=root_reserved)
