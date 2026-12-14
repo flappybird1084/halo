@@ -10,7 +10,7 @@ import torch
 from transformers.modeling_layers import GradientCheckpointingLayer
 
 from halo.env import env_flag, env_float
-from halo.hardware import is_consumer_blackwell_gpu
+from halo.hardware import is_blackwell_gpu, is_hopper_gpu
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers
 from halo.models.introspection.unwrapping import base_transformers_model
 
@@ -125,8 +125,9 @@ def reject_unplannable_run(ctx: PlanContext) -> None:
 
 def env_plans_checkpointing() -> bool:
     """Whether a run that sets ``gradient_checkpointing`` plans its layers without ``gradient_checkpointing_plan: auto``.
-    On by default on SM12x (RTX PRO 6000), whose ZeRO-2 runs keep most of the card free at short lengths."""
-    return env_flag(GRADIENT_CHECKPOINTING_PLAN_ENV, is_consumer_blackwell_gpu())
+    On by default on Hopper and Blackwell, where the plan prices each layer against the card's memory: it drops the
+    recompute where it fits (an H200 at 4k) and keeps every layer checkpointed where it does not (an H100)."""
+    return env_flag(GRADIENT_CHECKPOINTING_PLAN_ENV, is_hopper_gpu() or is_blackwell_gpu())
 
 
 def is_layer_checkpointed(index: int, every_n_layers: int) -> bool:
