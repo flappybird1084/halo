@@ -13,7 +13,7 @@ from halo.distributed.delta_weight_allgather import (
     DELTA_WEIGHT_ALLGATHER_ENV,
     DELTA_WEIGHT_ALLGATHER_PREFETCH_ENV,
     delta_weight_all_gather_enabled,
-    delta_weight_all_gather_prefetch_depth,
+    delta_weight_all_gather_prefetch_enabled,
 )
 from halo.distributed.expert_grad_all_to_all import (
     EXPERT_GRAD_ALL_TO_ALL_ENV,
@@ -74,7 +74,7 @@ def rank_uniform_settings() -> dict[str, object]:
         "HALO_FLEX_SLIDING": flex_sliding_enabled(),
         FP8_WEIGHT_ALLGATHER_ENV: fp8_weight_all_gather_enabled(),
         DELTA_WEIGHT_ALLGATHER_ENV: delta_weight_all_gather_enabled(),
-        DELTA_WEIGHT_ALLGATHER_PREFETCH_ENV: delta_weight_all_gather_prefetch_depth(),
+        DELTA_WEIGHT_ALLGATHER_PREFETCH_ENV: delta_weight_all_gather_prefetch_enabled(),
         SPARSE_EMBEDDING_COMM_ENV: sparse_embedding_comm_enabled(),
         EXPERT_GRAD_ALL_TO_ALL_ENV: expert_grad_all_to_all_enabled(),
         EXPERT_GRAD_ALL_TO_ALL_MAX_FRACTION_ENV: expert_grad_all_to_all_max_fraction(),

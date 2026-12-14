@@ -17,7 +17,7 @@ import torch.distributed as dist
 from torch.distributed.fsdp._fully_shard import _fsdp_param_group
 from torch.distributed.fsdp._fully_shard._fsdp_api import AllGather
 
-from halo.env import env_flag, env_float, env_int
+from halo.env import env_flag, env_float
 from halo.hardware import is_consumer_blackwell_gpu
 from halo.kernels.bitmask_delta import ShardTable, apply_changed_multi, changed_bits_multi, pack_changed_multi
 from halo.runtime.ranks import is_global_main_process
@@ -42,11 +42,11 @@ def delta_weight_all_gather_enabled() -> bool:
     return env_flag(DELTA_WEIGHT_ALLGATHER_ENV, is_consumer_blackwell_gpu())
 
 
-def delta_weight_all_gather_prefetch_depth() -> int:
-    """How many decoder units ahead each unit's pre-forward starts gathering (0: FSDP2's implicit next-unit order).
-    Where the held-copy budget freed a unit's copy its gather goes dense, several times longer than a unit's compute
-    at long rows, so it must start more than one unit early to hide."""
-    return env_int(DELTA_WEIGHT_ALLGATHER_PREFETCH_ENV, 2)
+def delta_weight_all_gather_prefetch_enabled() -> bool:
+    """On by default: a unit whose held copy is gone gathers dense, which at long rows outlasts a unit's compute, so
+    its gather starts two units early. Units that gather deltas keep FSDP2's order: an early delta gather's count
+    exchange would stall the host behind the previous unit's payload."""
+    return env_flag(DELTA_WEIGHT_ALLGATHER_PREFETCH_ENV, True)
 
 
 def supports_delta_weight_all_gather(fsdp_params: list) -> bool:
@@ -225,6 +225,19 @@ class DeltaWeightAllGather(AllGather):
             self.filled_event.record()
         self.filled_in_place = True
         return None
+
+    def holds_copy(self) -> bool:
+        """Whether this rank's next gather can send deltas: armed, supported and still holding every gathered buffer."""
+        if not (self.armed and self.supported):
+            return False
+        for fsdp_param in self.fsdp_params:
+            outputs = getattr(fsdp_param, "all_gather_outputs", [])
+            if (
+                len(outputs) != 1
+                or outputs[0].untyped_storage().nbytes() < outputs[0].numel() * outputs[0].element_size()
+            ):
+                return False
+        return True
 
     def _hold_at_reshard(self, fsdp_param) -> None:
         """Reshard re-registers the sharded parameter and, unless the budget says no, keeps the gathered buffer."""
